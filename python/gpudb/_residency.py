@@ -37,7 +37,7 @@ the deadline: readiness is delayed by at most `quiet_max_s` per such step,
 never withheld.
 """
 from __future__ import annotations
-from . import _interrupt
+from . import _errors, _interrupt
 
 import json
 import math
@@ -328,22 +328,21 @@ def _working_memory(err: str):
     (None, None). Only MiB is accepted: it is the unit the message is written
     in, and inventing a parse for units nobody emits would be inventing the
     measurement too."""
-    m = _WORKING_MEM_RE.search(err or "")
+    m = _WORKING_MEM_RE.search(_errors.fixed_part(err or ""))   # the backend's own words, not a quoted name
     if not m:
         return None, None
     return int(float(m.group(1)) * 2**20), int(float(m.group(2)) * 2**20)
 
 
 def _is_interrupt(err: str) -> bool:
-    return "INTERRUPT" in err.upper()
+    return _errors.is_interrupt(err)
 
 
 def _not_resident(err: str) -> bool:
     """The extension saying a set it was asked for is not there (or no longer
     what it was): a view whose lanes left the store, a source of a join that
     was replaced. Recoverable — the set is uploaded again."""
-    return ("no resident set" in err or "no resident column" in err
-            or "GPUDB_STALE" in err or "GPUDB_UPLOAD_DISCARDED" in err)
+    return _errors.not_resident(err)
 
 
 class ResidencyManager:
@@ -1406,7 +1405,7 @@ class ResidencyManager:
         except Exception as e:
             _interrupt.raise_if_interrupt()
             err = str(e)
-            if "GPUDB_UPLOAD_DISCARDED" in err:
+            if _errors.has_marker(err, "GPUDB_UPLOAD_DISCARDED"):
                 with self._lock:
                     s.state = "stale"
                     s.error = err[:200]
@@ -1457,9 +1456,7 @@ class ResidencyManager:
         is named as one — it is the case a person can act on (free the card,
         raise the budget, use a smaller set) and the case the budget's own
         arithmetic cannot see, because the bytes never became resident."""
-        head = (DEVICE_ERROR if ("GPUDB_DEVICE_UPLOAD_REFUSED" in err
-                                 or "out of memory" in err.lower()
-                                 or "allocation failed" in err.lower())
+        head = (DEVICE_ERROR if _errors.device_oom(err)
                 else "the upload failed: ")
         return head + err.splitlines()[0][:200]
 
@@ -2210,7 +2207,7 @@ class ResidencyManager:
             err = str(e)
             with self._lock:
                 s.finish_window = (t_fin, time.monotonic())
-            if "GPUDB_UPLOAD_DISCARDED" in err:
+            if _errors.has_marker(err, "GPUDB_UPLOAD_DISCARDED"):
                 return "stale"
             if _is_interrupt(err):
                 # the interrupt was seen after the scalar returned: the set

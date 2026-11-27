@@ -7709,6 +7709,68 @@ polars (not installed), Python 3.9–3.12 (every venv is 3.13; before 3.13
 `f_locals` is a snapshot dict rather than a proxy, which this layer reads the
 same way DuckDB does), and Windows paths.
 
+## 2026-11-27 — A second rule-1 review: relation hooks, all frames, error text, plan names
+
+A second independent review of the rule-1 fixes found five things, and this
+work found three more on the way.
+
+*Relation hooks reached code that never used gpudb.* The relation-write count
+added earlier the same day wrapped `DuckDBPyRelation`'s write methods
+process-wide: a plain DuckDB connection's `other.table("log").insert([i])` on
+an unrelated database dropped every gpudb connection's sets (0 of 40
+statements rewritten after it), and plain DuckDB code saw `(self, *a, **kw)`
+signatures and 5-frame tracebacks where DuckDB has 2. Measured with no hook at
+all (1.5.6, 2.0.1): `insert`, `insert_into`, `create`, `create_view` and a new
+table are all caught by what the wrapper already reads; only `update` and a
+non-SELECT `query(name, sql)` change data unseen, on an in-memory database. On
+2.x a relation carries the connection object that made it (`_con`), so the
+attribution is exact; on 1.x the relations the wrapper hands out are tagged
+and the tag follows every method that makes a relation (including `rel.k` and
+`rel["k"]`). The methods are now descriptors that hand any other relation
+DuckDB's own bound method (~0.14 µs per attribute lookup while a gpudb
+connection is open, nothing once the last one closes), and the count is per
+family. After: unrelated relation writes drop nothing, gpudb's own `update` /
+`query` writes are seen from every handle and derivation (7 of 7).
+
+*`python_scan_all_frames` scanned the wrapper.* With the setting on, DuckDB
+walks `f_back` (each frame's locals, then its globals; measured on all three
+versions) and found the wrapper's `query`, `a`, `kw`, `run`, `parameters`
+before the user's outer frames. The call now runs at the end of a chain of
+synthetic frames that mirrors the user's chain, on a fresh thread so nothing
+lies beyond it (~32 µs per statement, only with the setting on). Ctrl-C raises
+DuckDB's own `RuntimeError: Query interrupted` (chained to the
+KeyboardInterrupt on 1.x, as natively); a simulated interrupt
+(`_thread.interrupt_main`) wakes no blocked wait, so the wait runs in 50 ms
+slices.
+
+*Error text decided handling.* A table named `interrupt_log` made rewritten
+statements' failures re-raise as interrupts (13 user-visible errors in 4 144
+runs of the reviewer's race, 0 after; 11 on the published tree). Every such
+decision is now in `gpudb._errors`, keyed on type or on the extension's fixed
+lead-in. Along the way the tie-guard check was made to match the serialized
+`"error"('GPUDB_TIES` call: anchoring it on `error('` alone made `sql()` hand
+back relations that raised `GPUDB_TIES` on first read (caught by the suite).
+
+*Plan names collided.* A user's `PREPARE gpudb_plan_2` was overwritten and then
+deallocated by the wrapper; names now carry a random part per handle, and a
+statement through the wrapper that lists prepared statements drops the
+wrapper's first.
+
+*Native DuckDB 2.0.x raises on a LEFT JOIN that matches nothing* (17 rows,
+grouped by the build side, ordered): `ConversionException` INT128 → INT8, from
+compressed materialization narrowing the sum by the input column's
+statistics; 1.5.6 answers. gpudb returns 1.5.6's answer; documented, not
+emulated (KNOWN_ISSUES 2).
+
+Found on the way, both wrong answers in every release since the feature:
+a `*` over a derived table that computes a column under a base column's name
+was folded into `SELECT * FROM t` and read `t.v` (§4.16); and a TEMPORARY view
+shadowing a schema view was ignored for the schema's definition (§4.20).
+
+Remaining: one wrapper frame in a gpudb relation's error traceback, the
+wrapper's plans visible on the raw connection (KNOWN_ISSUES 3, 4), and a `*`
+over a derived table of plain named columns now declines.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:

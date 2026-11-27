@@ -47,6 +47,17 @@ def _has(e, pred) -> bool:
     return False
 
 
+def _has_own_star(e) -> bool:
+    """A STAR expression of this query level (a subquery's `*` is its own)."""
+    if isinstance(e, dict):
+        if e.get("class") == "SUBQUERY":
+            return False
+        return e.get("class") == "STAR" or any(_has_own_star(v) for v in e.values())
+    if isinstance(e, list):
+        return any(_has_own_star(v) for v in e)
+    return False
+
+
 def _is_spj(node: dict) -> bool:
     if not isinstance(node, dict) or node.get("type") != "SELECT_NODE":
         return False
@@ -181,6 +192,20 @@ def fold_once(tree: dict, names: Optional[list] = None, columns_of=None) -> bool
         if name.translate(IDENT_FOLD) in mapping:
             return False
         mapping[name.translate(IDENT_FOLD)] = it
+    # A `*` (or COLUMNS(*)) of THIS statement expands to the derived table's
+    # columns. Folded, it would expand to the base table's instead: every
+    # column of it, under the derived table's names but without their
+    # definitions (`SELECT * FROM (SELECT k, v + 100 AS v FROM t)` would read
+    # t.v). Only a derived table that is itself `SELECT *` passes its columns
+    # through unchanged.
+    # (`ORDER BY ALL` is a `*` too, the whole ORDER BY item: it names the
+    # select list's own items and folds like them)
+    order_exprs = [o.get("expression") for m in node.get("modifiers") or [] if m.get("type") == "ORDER_MODIFIER"
+                   for o in m.get("orders") or [] if (o.get("expression") or {}).get("class") != "STAR"]
+    other_mods = [m for m in node.get("modifiers") or [] if m.get("type") != "ORDER_MODIFIER"]
+    if _has_own_star([node.get("select_list"), node.get("group_expressions"), node.get("having"),
+                      node.get("where_clause"), order_exprs, other_mods]) and not (star and not mapping):
+        return False
     if arm_slot is not None:
         if star:
             return False                       # `arm.col` over SELECT * would lose its qualifier

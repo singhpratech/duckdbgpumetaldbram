@@ -28,7 +28,7 @@ from typing import List, Optional, Tuple
 
 import duckdb
 
-from . import __version__, connect
+from . import __version__, _errors, connect
 
 PROMPT = "gpudb> "
 CONTINUE = "  ...> "          # the `>` sits under the `>` of the prompt above it
@@ -354,7 +354,7 @@ class Shell:
         failure, then render the healed statement. Returns a note for the
         footer, or None when the error was the user's own."""
         last = self.con.last_rewrite()
-        if not last.get("rewritten") or "INTERRUPT" in str(e).upper():
+        if not last.get("rewritten") or _errors.is_interrupt(e):
             self.fail(str(e))
             return None
         why = str(e).splitlines()[0]

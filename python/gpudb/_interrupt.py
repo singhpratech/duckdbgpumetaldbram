@@ -18,14 +18,15 @@ from __future__ import annotations
 import sys
 import threading
 
-import duckdb
+import duckdb  # noqa: F401  (kept for callers that import it from here)
+
+from . import _errors
 
 BACKGROUND_THREAD = "gpudb-residency"     # _residency.ResidencyManager's worker
 
 
 def is_interrupt(e: BaseException) -> bool:
-    return isinstance(e, duckdb.InterruptException) or \
-        str(e).lstrip().upper().startswith("INTERRUPT")
+    return _errors.is_interrupt(e)
 
 
 def raise_if_interrupt(e: BaseException = None) -> None:

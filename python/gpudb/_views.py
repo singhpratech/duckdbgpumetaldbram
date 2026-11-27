@@ -48,8 +48,11 @@ class ViewCatalog:
             rows = self.con.execute(
                 "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal AND NOT temporary "
                 "AND database_name = ? AND schema_name = ?", [db, sch]).fetchall()
+            # a table of the name, or a TEMPORARY view (it shadows the schema's
+            # view of the same name), is the binder's to resolve
             self.tables = {r[0].translate(IDENT_FOLD) for r in self.con.execute(
-                "SELECT table_name FROM duckdb_tables() WHERE NOT internal").fetchall()}
+                "SELECT table_name FROM duckdb_tables() WHERE NOT internal UNION ALL "
+                "SELECT view_name FROM duckdb_views() WHERE NOT internal AND temporary").fetchall()}
         except Exception:
             _interrupt.raise_if_interrupt()
             return

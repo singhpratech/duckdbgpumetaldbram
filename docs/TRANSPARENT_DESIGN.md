@@ -332,6 +332,18 @@ relations (BENCHMARK.md, 2026-09-18). A statement whose literals change on
 every execution renders a new text every time, never comes back, and is never
 prepared.
 
+The prepared statements live in the user's connection, beside the user's own.
+Their names are `gpudb_plan_<random>_<n>`, the random part chosen once per
+handle: until 2026-11-27 they were `gpudb_plan_<n>`, and a user's own
+`PREPARE gpudb_plan_2` was replaced by the wrapper's plan and then
+deallocated with the wrapper's (`EXECUTE gpudb_plan_2` raised "does not
+exist"; every release with plans). A statement through the wrapper that
+reads `duckdb_prepared_statements()` drops the wrapper's plans first, so it
+lists the user's only; read on the raw DuckDB connection, the wrapper's are
+visible (KNOWN_ISSUES). Not preparing at all was measured and rejected: the
+plan saves 0.03–0.1 ms on a typical rewritten statement and 0.46–0.70 ms
+(22–26%) on a global aggregate.
+
 A plan may not freeze the answer, and it does not. The staleness guard (§5.4)
 is a volatile scalar over a live `count(*)` of the base table, inside the plan:
 it runs on every execution, and a write behind a prepared plan raises
@@ -454,6 +466,32 @@ texts. A statement that arrives through the gpudb shell has no Python caller
 and sees only `__builtins__`, which eval requires and through which DuckDB
 imports modules. The added cost is ~0.6 µs per call; no frame is cached, and
 the caller's locals are released by reference counting alone.
+
+With `python_scan_all_frames` on (a session setting, off by default) DuckDB
+walks `f_back` from that frame, each frame's locals then its globals, and
+binds the first match (measured on 1.5.6, 2.0.0 and 2.0.1). Behind the one
+synthetic frame lay the wrapper's own frames — `query`, `run`, `a`, `kw` bound
+before the user's outer frames were reached. With the setting on, the call
+runs at the end of a chain of synthetic frames, one per user frame in the same
+order (each with that frame's globals, a lazy view of its locals, its file and
+line), on a fresh thread so that nothing lies beyond the outermost; the caller
+waits, and Ctrl-C interrupts the statement. The setting is read per handle,
+once, and again after a SET / RESET / PRAGMA has run (a cursor does not
+inherit a SET).
+
+**What an error is, decided without user text (2026-11-27).** An error from a
+rewritten statement can carry user-controlled text anywhere: a resident
+set's name holds the table's and the columns' names. Deciding by substring — an
+interrupt was any error whose text contained `INTERRUPT` — made every failure
+of a rewritten statement over a table called `interrupt_log` re-raise to the
+user instead of being answered natively (10 user-visible errors in 11 558
+runs). `gpudb._errors` holds every such decision: an interrupt is DuckDB's
+`InterruptException` (or text starting with its own `INTERRUPT Error:`
+prefix); the extension's markers (`GPUDB_STALE`, `GPUDB_TIES`,
+`GPUDB_UPLOAD_DISCARDED`, `GPUDB_UPLOAD_EMPTY`) count only at the start of
+the message body; device out-of-memory and working-memory phrases count only
+in the extension's fixed lead-in before the first quote; the renderer's
+literal declines match whole.
 
 The wrapper's own helper queries (DESCRIBE, the parse, statistics, uploads,
 probes) still run from its own frames and never bind a user's object. A
@@ -1389,6 +1427,19 @@ guard: eight `(SELECT count(*) FROM t)` scalar subqueries in one SELECT took
 count(*)) AS ok FROM t1 UNION ALL …)`: 0.27 ms for eight tables. Q8 2.5×, and
 every multi-table statement gained (Q5 3.6 → 4.8×, Q9 6.7 → 8.2×).
 
+A `*` of the statement over a derived table expands to the derived table's
+columns; folded, it would expand to the base table's, under the same names
+but without their definitions. `SELECT k, sum(v) FROM (SELECT * FROM (SELECT
+k, v + 100 AS v FROM t) u) w GROUP BY k` was folded innermost-first into
+`SELECT * FROM t` and summed `t.v` (every release since folding; found
+2026-11-27 through a view whose body DuckDB's relational API had written as
+`SELECT * FROM (…) AS unnamed_relation_…`). A level whose own clauses hold a
+`*` (a subquery's `*` is its own; `ORDER BY ALL`, a `*` that names the select
+list, does not count) is now folded only over a derived table that is itself
+a bare `SELECT *`. Declined: a `*` over a derived table that selects
+named columns, even plain ones (`SELECT * FROM (SELECT k, v FROM t WHERE …)`),
+which folding could not tell from a table with more columns.
+
 ### 4.17 count(DISTINCT x)
 No kernel: `SELECT k, count(DISTINCT x), sum(v) … GROUP BY k` becomes an inner
 device GROUP BY over (k, x) and an outer statement in which DuckDB counts the
@@ -1558,6 +1609,11 @@ table changing, so a statement built on views remembers their definitions and
 re-reads `duckdb_views()` for those names on every run (~0.2 ms): a view
 redefined from any connection — or replaced by a table of the same name — is
 noticed on the next statement, which is rebuilt from the new definition.
+A TEMPORARY view of the same name shadows the schema's view (DuckDB binds an
+unqualified name in `temp` first): it is left to the binder like a table of
+the name, and a temporary view created later is noticed the same way as a
+redefinition. Until 2026-11-27 the temporary one was ignored and the schema's
+definition inlined (every release since views were inlined).
 
 ### 4.21 Shorthand: GROUP BY ALL, ordinals, ORDER BY ALL
 DuckDB's shorthand is spelled out before the decision (`_syntax.normalise`), by
@@ -2586,23 +2642,35 @@ review found three that did not):
   stand in a lane, not only the one that called. `register`, `unregister` and
   `append` already invalidated. An `appender` adds rows only, which the
   row-count guard sees.
-* **A relation's methods.** `insert`, `insert_into`, `create` / `to_table`,
-  `update`, `create_view` / `to_view`, and `query(name, sql)` — which runs any
-  SQL, `UPDATE` and `SET` included — write inside DuckDB where the wrapper is
-  not called. They are counted where they are called: the methods are wrapped
-  once per process on the `DuckDBPyRelation` class (`_hook_relation_writes`),
-  so a relation stays a real relation — `isinstance` and a replacement scan
-  `FROM rel` still see one — and `query` with a single SELECT is not counted.
-  The wrapper is a Python function, which put a frame of its own between the
-  caller and DuckDB: `rel.query("z", "… FROM df")` stopped finding the
-  caller's `df` (introduced with the counting, found the same day); the
-  wrapped methods now call DuckDB from the caller's frame (§3.3).
-  A relation does not say which connection made it, so the count is
-  process-wide: a connection that sees it move drops its sets and decisions
-  and reads its settings again before its next statement
-  (`Connection._relation_write_check`, one integer comparison per statement).
-  A relation write anywhere in the process therefore costs every gpudb
-  connection one rebuild; correctness does not depend on which.
+* **A relation's methods.** A relation can write inside DuckDB where the
+  wrapper is not called: `insert`, `insert_into`, `create` / `to_table`,
+  `update`, `create_view` / `to_view`, and `query(name, sql)`, which runs any
+  SQL. Measured with no hook at all (1.5.6, 2.0.1): an insert moves the
+  row-count guard, a new table or view is new to every decision, and a file
+  database moves its file — only `update` and a `query` that is not one
+  SELECT change data without moving anything the wrapper reads, on an
+  in-memory database. Those two are counted, and only on a relation of a
+  gpudb connection. The attribution is exact: on DuckDB 2.x a relation
+  carries the very connection or cursor object that made it (`_con`), which
+  the wrapper registers for each of its handles; on 1.x it does not, so the
+  relations the wrapper hands out (`sql` / `query` / `from_query`, `table`,
+  `values`, `read_*`, …) are tagged, and so is every relation a method of a
+  tagged one makes (`filter`, `project`, `rel.k`, `rel["k"]`, …). A relation
+  that outlives the cursor that made it counts for that cursor's family. The
+  methods are replaced on the class by descriptors while a gpudb connection
+  is open and put back when the last one closes: a relation of any other
+  connection gets DuckDB's own bound method back from the attribute lookup —
+  no frame, no counting, DuckDB's signature and traceback (~0.14 µs per
+  lookup while installed). A gpudb relation's method calls DuckDB from the
+  caller's frame (§3.3), keeps DuckDB's signature, and drops the wrapper's
+  frames from an error's traceback but the one it raises from. The count is
+  per family (`_note_family_write`): a member that sees it move drops its sets
+  and decisions and reads its settings again before its next statement
+  (`Connection._relation_write_check`). Introduced 2026-11-27 as a
+  process-wide count over every relation method; a plain DuckDB connection's
+  `insert` on an unrelated database then dropped every gpudb connection's
+  sets, and plain DuckDB code saw the wrapper's signature and frames (found
+  by the second independent review the same day).
 * **Another connection to the same database.** `duckdb.connect(':memory:name')`
   anywhere in the process opens the one shared instance of that name, and a
   plain connection's UPDATE there leaves nothing the wrapper can read: no file,
