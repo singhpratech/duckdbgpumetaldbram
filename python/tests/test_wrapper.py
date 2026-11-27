@@ -2490,7 +2490,136 @@ def run():
     merged_review_checks()
     settings_names_checks()
     describe_checks()
+    attached_db_checks()
+    statement_effect_checks()
     return report()
+
+
+def attached_db_checks():
+    """§5.9: a resident set stands for a table only where every write to it can be
+    seen, and an attached database is what is attached under its name NOW."""
+    print("== attached databases")
+    import tempfile
+    d = tempfile.mkdtemp(prefix="gpudb_att_")
+    main, x, y = (os.path.join(d, n) for n in ("m.db", "x.db", "y.db"))
+    for path, mult in ((x, 1), (y, 3)):
+        c0 = duckdb.connect(path)
+        c0.execute(f"CREATE TABLE t AS SELECT (i % 10)::INTEGER AS k, ('S' || (i % 4)) AS s, (i * {mult})::BIGINT AS v "
+                   f"FROM range(200000) r(i)")
+        c0.close()
+    q = "SELECT s, sum(v) FROM t GROUP BY s ORDER BY s"
+    cfg = {"allow_unsigned_extensions": "true"}
+    for via in ("root", "cursor"):
+        con = gpudb.connect(main, residency="eager", floor_rows=0, thresholds=False)
+        who = con if via == "root" else con.cursor()
+        who.execute(f"ATTACH '{x}' AS a2")
+        who.execute("USE a2")
+        for _ in range(3):
+            who.execute(q).fetchall()
+        dev = who.last_rewrite()["rewritten"]
+        raw = duckdb.connect(main, config=cfg)                  # the same instance
+        raw.execute("UPDATE a2.t SET v = v + 1000 WHERE k = 3")
+        want = raw.execute("SELECT s, sum(v) FROM a2.t GROUP BY s ORDER BY s").fetchall()
+        check(dev and who.execute(q).fetchall() == want and who.sql(q).fetchall() == want,
+              f"attached: a plain connection's UPDATE of a file ATTACHed through the {via} is seen (device before: {dev})")
+        raw.execute("DETACH a2")
+        raw.execute(f"ATTACH '{y}' AS a2")                       # same alias, same row count, other data
+        want = raw.execute("SELECT s, sum(v) FROM a2.t GROUP BY s ORDER BY s").fetchall()
+        for _ in range(2):
+            got = who.execute(q).fetchall()
+        check(got == want, f"attached: another database ATTACHed under the alias by a plain connection is "
+                           f"the one answered ({via})")
+        raw.close()
+        con.close()
+    for via in ("root", "cursor"):
+        con = gpudb.connect(main, residency="eager", floor_rows=0, thresholds=False)
+        who = con if via == "root" else con.cursor()
+        who.execute("ATTACH ':memory:' AS m2")
+        who.execute("CREATE TABLE m2.t AS SELECT (i % 10)::INTEGER AS k, i::BIGINT AS v FROM range(100000) r(i)")
+        who.execute("USE m2")
+        who.execute("SELECT k, sum(v) FROM t GROUP BY k").fetchall()
+        check(who.last_rewrite()["reason"] == "attached",
+              f"attached: an in-memory database ATTACHed through the {via} is DuckDB's to answer "
+              f"({who.last_rewrite()['reason']})")
+        con.close()
+    con = gpudb.connect(main, residency="eager", floor_rows=0, thresholds=False)
+    con.execute(f"ATTACH '{x}' AS ro (READ_ONLY)")
+    con.execute("USE ro")
+    qr = "SELECT s, sum(v) FROM t GROUP BY s ORDER BY s"
+    for _ in range(3):
+        got = con.execute(qr).fetchall()
+    ref = duckdb.connect(x, read_only=True)
+    check(got == ref.execute("SELECT s, sum(v) FROM t GROUP BY s ORDER BY s").fetchall(),
+          f"attached: a READ_ONLY attachment answers as natively (device: {con.last_rewrite()['rewritten']})")
+    ref.close()
+    con.close()
+
+
+def statement_effect_checks():
+    """§5.2: what a statement that is not a SELECT drops is what it can change:
+    a table's data drops the sets, a name drops the decisions (and the sets an
+    object of the same name could shadow), anything else drops nothing — and a
+    relation built before it is read as natively, or its guard trips."""
+    print("== what a non-SELECT statement changes")
+    from gpudb import _classify as K
+    c0 = duckdb.connect()
+    want = {"PRAGMA version": "nothing", "CHECKPOINT": "nothing", "FORCE CHECKPOINT": "nothing", "VACUUM": "nothing",
+            "ANALYZE": "nothing", "CREATE INDEX ix ON t(k)": "nothing", "COMMENT ON TABLE t IS 'x'": "nothing",
+            "SET VARIABLE z = 1": "nothing", "PREPARE p AS SELECT 1": "nothing", "DEALLOCATE p": "nothing",
+            "EXPORT DATABASE '/nonexistent/x'": "nothing", "COPY t TO '/dev/null'": "nothing",
+            "COPY (SELECT * FROM t) TO '/dev/null'": "nothing", "EXPLAIN UPDATE t SET v = 1": "nothing",
+            "CREATE TEMP TABLE x AS SELECT 1 AS a": "names", "CREATE VIEW vv AS SELECT 1 AS a": "names",
+            "CREATE MACRO m(a) AS a + 1": "names", "DROP VIEW vv": "names", "ATTACH ':memory:' AS q": "names",
+            "INSERT INTO t VALUES (1, 1)": "data", "UPDATE t SET v = 1": "data", "DELETE FROM t": "data",
+            "TRUNCATE t": "data", "CREATE OR REPLACE TABLE t AS SELECT 1 AS k": "data", "DROP TABLE t": "data",
+            "ALTER TABLE t ADD COLUMN w INTEGER": "data", "COPY t FROM '/dev/null'": "data",
+            "EXPLAIN ANALYZE UPDATE t SET v = 1": "data", "EXECUTE p": "data", "CALL dbgen(sf = 0)": "data",
+            "DETACH q": "data", "DROP SCHEMA s CASCADE": "data", "PRAGMA some_future_pragma": "data"}
+    bad = []
+    for text, kind in want.items():
+        try:
+            st = K.split(c0, text)
+        except Exception:      # noqa: BLE001
+            st = None
+        if not st:
+            st = [K.Stmt(type="UNKNOWN", query=text)]
+        got = K.effect(c0, st[0])[0] if not K.is_select(st[0]) else "nothing"
+        if got != kind:
+            bad.append((text, got, kind))
+    check(not bad, f"effect: every statement kind classified as it can change ({bad})")
+    setup = "CREATE OR REPLACE TABLE se AS SELECT (i % 7)::INTEGER AS k, i::BIGINT AS v FROM range(100000) r(i)"
+    q = "SELECT k, sum(v) AS s FROM se GROUP BY k ORDER BY k"
+    stays = ["PRAGMA version", "CREATE TEMP TABLE x1 AS SELECT 1 AS a", "SET VARIABLE z = 1", "CHECKPOINT",
+             "CREATE VIEW vx AS SELECT 1 AS a", "CREATE MACRO mx(a) AS a + 1", "CREATE INDEX ixs ON se(k)",
+             "COMMENT ON TABLE se IS 'x'"]
+    moves = ["CREATE TEMP TABLE se AS SELECT 9 AS k, 100::BIGINT AS v", "UPDATE se SET v = v + 1 WHERE k = 2",
+             "EXPLAIN ANALYZE UPDATE se SET v = v + 1 WHERE k = 3", "ALTER TABLE se ADD COLUMN w INTEGER"]
+    errs, wrong = [], []
+    for st in stays + moves:
+        for via in ("same", "cursor"):
+            con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            n = duckdb.connect()
+            con.execute(setup)
+            n.execute(setup)
+            for _ in range(3):
+                con.execute(q).fetchall()
+            rel, nrel = con.sql(q), n.sql(q)
+            (con if via == "same" else con.cursor()).execute(st)
+            (n if via == "same" else n.cursor()).execute(st)
+            want_rows = nrel.fetchall()
+            try:
+                got = rel.fetchall()
+                if got != want_rows:
+                    wrong.append((st, via))
+            except Exception as e:     # noqa: BLE001 — the guard tripping
+                if st in stays:
+                    errs.append((st, via, str(e)[:60]))
+            if (con if via == "same" else con.cursor()).execute(q).fetchall() != (n if via == "same" else n.cursor()).execute(q).fetchall():
+                wrong.append((st, via, "after"))
+            con.close()
+            n.close()
+    check(not wrong, f"effect: a relation read after a non-SELECT never returns other rows than native's ({wrong})")
+    check(not errs, f"effect: ... and one that changes no data and no name it reads answers rather than trips ({errs})")
 
 
 def describe_checks():
@@ -7041,11 +7170,17 @@ def set_drop_checks():
                   f"({lr['reason'] or 'rewritten'})")
         check(uploads() == before, f"SET drops: ... and nothing was uploaded again ({before} -> {uploads()})")
     check(con._timing_gen > gen, "SET drops: a SET of threads / memory has every measured verdict re-timed")
-    # a SET the wrapper does not classify drops everything, as any other statement does
+    # a variable is read only by getvariable(), which no lane holds: it drops nothing (§5.2)
     b.execute("SET VARIABLE x = 1")
     _typed(con, qs[0])
+    check(con.last_rewrite()["rewritten"],
+          f"SET drops: SET VARIABLE drops nothing ({con.last_rewrite()['reason'] or 'rewritten'})")
+    # a SET the wrapper does not classify drops everything, as any other statement does
+    b.execute("SET arrow_large_buffer_size = true")
+    _typed(con, qs[0])
     check(con.last_rewrite()["reason"] == "not_resident",
-          f"SET drops: SET VARIABLE drops the resident sets, as documented ({con.last_rewrite()['reason']})")
+          f"SET drops: a SET of a setting the wrapper does not classify drops the resident sets "
+          f"({con.last_rewrite()['reason']})")
     con.close()
 
 

@@ -1949,15 +1949,44 @@ member is handled by type:
   every set, then the first keyword decides open (`BEGIN`, `START`) or
   closed (`COMMIT`, `END`, `ROLLBACK`, `ABORT`); anything else is treated
   as open, the direction that never rewrites (§5.4).
-- **Anything else** — `INSERT`, `UPDATE`, `DELETE` (also `TRUNCATE`),
-  `MERGE_INTO`, `COPY`, `CREATE`, `ALTER`, `DROP`, `ATTACH`, `DETACH`,
-  `SET` (also `USE`, `PRAGMA`, `RESET`), `CALL` (also `CHECKPOINT`),
-  `PREPARE`/`EXECUTE`, `LOAD` (also `INSTALL`), `VACUUM`, `EXPORT`, and
-  any type added by a later DuckDB — invalidates **every** resident set on
-  that database before the statement runs and clears the resolution cache.
-  The parenthesised aliases are how DuckDB 1.4.5 actually types those
-  statements (checked 2026-09-03). Conservative on purpose: a miss runs
-  native, so over-invalidation costs at most a re-upload, never an answer.
+- **Anything else** is classified by what it can change (`_classify.effect`,
+  2026-11-27; before then every one of them dropped every resident set, which
+  broke a `sql()` relation built before a `PRAGMA version` or a
+  `CREATE TEMP TABLE` — its guard found no set — although nothing it reads had
+  moved):
+  - *a table's data or definition* — `INSERT`, `UPDATE`, `DELETE` (also
+    `TRUNCATE`), `MERGE_INTO`, `COPY … FROM`, `COPY FROM DATABASE`, `ALTER`,
+    `DROP TABLE` / `DROP SCHEMA`, `CREATE OR REPLACE TABLE`, `DETACH`,
+    `EXECUTE`, `CALL` (other than a checkpoint), an `EXPLAIN ANALYZE` of any
+    of these (it runs what it explains: before this an `EXPLAIN ANALYZE
+    UPDATE` was taken for a read, and the sets kept answering from the old
+    rows), a pragma that is not one of the read-only ones, and any kind a
+    later DuckDB adds — drops every resident set and every decision, as before;
+  - *what a name binds to* — a new table, view, macro, type or sequence, a
+    dropped view or macro, `ATTACH`, `LOAD` / `INSTALL` — drops the
+    decisions of the family (they are taken again) and keeps the sets, whose
+    data has not moved, except the sets of a table whose name the new or
+    dropped object carries: a relation built before it re-binds that name
+    when it is read (a native relation reads a temp table created under its
+    table's name afterwards, measured on 1.5.6, 2.0.0 and 2.0.1), so its guard
+    must trip rather than answer from the old table. A `USE` or a change of
+    `search_path` / `schema` that moves where an unqualified name is looked
+    up (the current database and the search path with each entry's database
+    spelled out: `''` and `'main'` are one scope) re-binds every such name on
+    that connection, and drops every set for the same reason;
+  - *nothing a decision reads* — `PRAGMA version` and the other read-only
+    pragmas, `CHECKPOINT`, `VACUUM` / `ANALYZE`, `EXPORT DATABASE`,
+    `COPY … TO`, `CREATE INDEX`, `COMMENT ON`, `PREPARE` / `DEALLOCATE`,
+    `SET VARIABLE`, a plain `EXPLAIN` — drops nothing.
+  DuckDB's type is the first cut and it is coarse (`CHECKPOINT` and `CALL
+  dbgen()` are both `CALL`, `PRAGMA version` is `PRAGMA` on 2.0 and `SELECT` on
+  1.5, `IMPORT DATABASE` is `PRAGMA` on 2.0, every `CREATE` is `CREATE`), so
+  the text decides within a type, and what the text does not settle is a
+  change of data. A statement that drops no set first looks for a write by
+  another connection (§5.9), since the file snapshot is retaken after it runs.
+  Settings are §5.11. A relation built before a change of DATA still trips
+  its guard when read (a relation is re-run on every read; it is DuckDB's own
+  object once handed back): that class is known-open by decision.
 
 The client's non-SQL write paths — `Appender`, `con.append`, `register` —
 are wrapped by the same invalidation as an optimisation, but correctness does
@@ -2629,6 +2658,37 @@ review found three that did not):
   `off`, the detail says why). Coverage cost: statements on `':memory:<name>'`
   run on DuckDB; `':memory:'` alone is private to its connection and is
   unaffected.
+
+* **An attached database** (2026-11-27, a second independent review). The
+  file watch covered the files attached when the root last looked: a file
+  attached through a CURSOR was never watched, an attached in-memory database
+  has no file, and a plain connection of the same instance could `DETACH` the
+  alias and `ATTACH` another database under it — the guard counted the same
+  rows, and the device answered from the first one. Now a table resolves for
+  the device only where every write to it can be seen
+  (`Connection._resolve_table`): the database `connect()` opened, as before,
+  or an attached DuckDB database in a local file, whose file and WAL join the
+  family's watch list whichever member (or connection the family does not
+  see) attached it — a file watched before keeps its snapshot, so a write not
+  yet looked at is still seen. An attached in-memory database, and one of
+  another storage (a scanner, a remote file), decline with reason
+  `attached`. And what is attached under the alias is part of the decision:
+  every attached database a decision reads is named by its identity
+  (`database_oid | path | type` from `duckdb_databases()`; a re-ATTACH, even
+  of the same file, gives a new oid — measured on 1.5.6 and 2.0.1), read in
+  the same round trip as the settings before every statement on the device
+  (§5.11), so a database swapped under the alias takes the decision again
+  over the new tables, whose sets are other sets. The read costs about 200 µs
+  on 2.0.1 (100 on 1.5.6) for a statement over an attached database, and
+  nothing for one over the database `connect()` opened. Not covered: that
+  database itself DETACHed by a plain connection of the instance and another
+  ATTACHed under its name (DuckDB allows it; the root's statements then fail
+  natively until it is re-attached) — reading its identity before every
+  statement would cost every statement the 200 µs, so it is left to the file
+  watch, which sees a re-attach of a file that has a WAL or is checkpointed,
+  and is otherwise open. An exact free signal would be the guard comparing
+  the table's catalog oid in the extension (`gpu_assert_rows`), which a
+  later extension release can add.
 
 ### 5.10 Resident columns: the store
 The storage design that replaces per-statement sets with per-table columns —

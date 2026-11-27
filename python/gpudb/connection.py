@@ -353,6 +353,24 @@ _SET_RE = re.compile(r'^\s*(?:(?:SET|RESET)\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?|P
 _USE_RE = re.compile(r"^\s*USE\s", re.IGNORECASE)
 _PRAGMA_RE = re.compile(r"^\s*PRAGMA\s+([A-Za-z_][A-Za-z0-9_]*)\s*;?\s*$", re.IGNORECASE)
 _UPPER_RE = re.compile(r"[A-Z]")
+# §5.9: what is attached under a name NOW — a re-ATTACH under the same alias (even of
+# the same file) gives the database a new oid (measured on 1.5.6 and 2.0.1)
+_DB_IDENTITY_SQL = ("(SELECT database_oid::VARCHAR || '|' || coalesce(path, '') || '|' || type "
+                    "FROM system.main.duckdb_databases() WHERE database_name = {})")
+
+
+def _name_scope(settings) -> tuple:
+    """Where an unqualified table name is looked up: the current database and
+    the search path with each entry's database spelled out (`''` and `'main'`
+    are one scope, measured on 1.5.6 and 2.0.1)."""
+    st = settings or {}
+    db = str(st.get("database") or "")
+    entries = [e.strip().strip('"') for e in str(st.get("search_path") or "").split(",") if e.strip()] or ["main"]
+    return db, tuple(e if "." in e else f"{db}.{e}" for e in entries)
+
+
+def _q(s: str) -> str:
+    return "'" + str(s).replace("'", "''") + "'"
 _DEFAULT_EXPRESSION_DEPTH = 1000
 _TEMP_RE = re.compile(r"\btemp(?:orary)?\b", re.IGNORECASE)
 _ORDER_RE = re.compile(r"\b(?:ORDER\s+BY|LIMIT)\b", re.IGNORECASE)
@@ -708,6 +726,7 @@ class Connection:
         # ... and what its bound plan holds that a lane setting can move (§5.11)
         self._expr_feats: Dict[Tuple[str, str], set] = {}
         self._decision_lane_names: set = set()
+        self._decision_dbs: set = set()          # attached databases the decision reads (§5.9)
         self._select_template: Optional[dict] = None
         # §5.11: the settings in force as last read (None until this connection
         # first needs them: a cursor costs nothing to make), the names this
@@ -756,6 +775,11 @@ class Connection:
             self._refresh_settings()
             self._probe_extension()
             self._read_only = bool(read_only)
+            try:
+                self._primary_db = str(_one(self._raw.execute("SELECT current_database()"))[0])
+            except Exception:
+                _interrupt.raise_if_interrupt()
+                self._primary_db = ""
             self._watch_files = self._watched_files()
             self._write_snapshot = self._snapshot_files()
             budget = parse_memory_budget(memory_budget)
@@ -927,6 +951,7 @@ class Connection:
             if sql is None:
                 sql = "SELECT " + ", ".join(
                     "system.main.current_database()" if n == "database"
+                    else _DB_IDENTITY_SQL.format(_q(n[3:])) if n.startswith("db:")
                     else f"system.main.current_setting('{n}')" for n in want)
                 self._settings_sqls[want] = sql
             t0 = time.perf_counter()
@@ -1042,6 +1067,14 @@ class Connection:
         # 'read': re-read when it has RUN, drop what the new values change; a SET
         # other connections see moves the family's generation (each sibling
         # re-reads before its next decision)
+        m = _SET_RE.match(text or "")
+        if _USE_RE.match(text or "") or (m and m.group(1).lower() in ("search_path", "schema")):
+            # what an unqualified name binds to on this connection: a relation built
+            # here earlier re-binds when read (measured: a native relation follows a
+            # USE or a search_path to another database's table of the same name), so
+            # if the values MOVE (read when it has run, `_after`) the sets go and its
+            # guard trips rather than answer from the old table
+            self._names_after = True
         self._refresh_after = True
         self._bump_after = self._bump_after or self._family_visible(text)
 
@@ -1191,6 +1224,13 @@ class Connection:
         names.add("max_expression_depth")
         d.upper_names = plan is None or any(_UPPER_RE.search(o.name or "") for o in (plan.outputs or []))
         d.settings = {n: self._settings[n] for n in names if n in self._settings}
+        if d.rewritten and self._decision_dbs:
+            # §5.9: the identity of each attached database the decision reads, read
+            # with the settings before every statement on the device — a database
+            # re-attached under the alias (another file, or the same one again)
+            # takes the decision again, and its sets are other sets
+            dbn = tuple(f"db:{x}" for x in sorted(self._decision_dbs))
+            d.settings.update(self._read(dbn))
 
     def _check_settings(self, d: "Decision") -> Optional[str]:
         """§5.11: before a statement runs on the device, the settings its
@@ -2154,11 +2194,15 @@ class Connection:
             self._refresh_after = False
             try:
                 self._stmt_vals = {}             # what this statement read is from before it ran
+                before = _name_scope(self._settings)
+                names_moved = self.__dict__.pop("_names_after", False)
                 if self._refresh_settings():
+                    if names_moved and before != _name_scope(self._settings):
+                        self._drop_sets_named({"*"})
                     # what was decided under values no longer in force goes (§5.11)
                     self._prune_decisions()
-                if not self._parent:
-                    self._watch_files = self._watched_files()
+                # an ATTACH / DETACH by any member: the family's watch list (§5.9)
+                self._rewatch()
             except Exception:
                 _interrupt.raise_if_interrupt()
                 pass
@@ -2185,12 +2229,13 @@ class Connection:
         database file and its write-ahead log. Nothing for :memory: databases and
         nothing for a read-only connection (nobody can write the file while it is
         open read-only)."""
-        if getattr(self, "_read_only", False):
-            return []
         out: List[str] = []
         try:
-            for (path,) in self._raw.execute(
-                    "SELECT path FROM duckdb_databases() WHERE NOT internal AND path IS NOT NULL AND path <> ''").fetchall():
+            for (name, path, ro) in self._raw.execute(
+                    "SELECT database_name, path, readonly FROM duckdb_databases() "
+                    "WHERE NOT internal AND path IS NOT NULL AND path <> ''").fetchall():
+                if getattr(self, "_read_only", False) and name == getattr(self, "_primary_db", None):
+                    continue            # opened read-only here: nobody can write it while it is open
                 if path and path != ":memory:":
                     out += [path, path + ".wal"]
         except Exception:
@@ -2207,6 +2252,64 @@ class Connection:
             except OSError:
                 snap.append(None)
         return tuple(snap)
+
+    def _resolve_table(self, catalog: str, schema: str, name: str):
+        """`_resolve.resolve`, and then §5.9: a resident set may stand for a table
+        only where every write to it can be seen. The database opened by
+        `connect()` is watched (its file, or no other connection can open it); an
+        attached one must be a DuckDB database in a file — whose writes the file
+        watch sees, by whichever connection or process — and is named by its
+        identity (`_decision_dbs`), read with the settings before every
+        statement on the device. An attached in-memory database, or one of
+        another storage (a SQLite or Postgres scanner, a remote or object-store
+        file), can be written by any connection of the instance with no trace
+        the wrapper can read: DuckDB answers."""
+        ident, why = _resolve.resolve(self._raw, catalog, schema, name)
+        if ident is None:
+            return ident, why
+        root = self._root()
+        if ident.catalog == getattr(root, "_primary_db", None):
+            return ident, why
+        try:
+            row = self._raw.execute(
+                "SELECT path, type, readonly FROM duckdb_databases() WHERE database_name = ?",
+                [ident.catalog]).fetchone()
+        except Exception:
+            _interrupt.raise_if_interrupt()
+            row = None
+        path, kind = (row[0], str(row[1]).lower()) if row else (None, "")
+        local = bool(path) and path != ":memory:" and "://" not in path and os.path.isfile(path)
+        if kind != "duckdb" or not local:
+            what = (f"an attached database of type {kind or '?'}" if kind != "duckdb"
+                    else "an attached in-memory database" if not path or path == ":memory:"
+                    else "an attached database that is not a local file")
+            self._last.detail = (f"{ident.catalog}.{ident.schema}.{ident.table} is in {what}: a write to it by "
+                                 f"any connection of the instance leaves no trace the wrapper can read, so "
+                                 f"DuckDB answers")
+            return None, "attached"
+        if path not in root._watch_files:
+            root._rewatch()
+        self._decision_dbs.add(ident.catalog)
+        return ident, why
+
+    def _rewatch(self) -> None:
+        """The files to watch now (an ATTACH by any member, or by a connection the
+        family does not see); a file watched before keeps its snapshot, so a write
+        to it not yet looked at is still seen."""
+        root = self._root()
+        old = dict(zip(root._watch_files, root._write_snapshot or ()))
+        root._watch_files = root._watched_files()
+        snap = []
+        for f in root._watch_files:
+            if f in old:
+                snap.append(old[f])
+                continue
+            try:
+                st = os.stat(f)
+                snap.append((st.st_size, st.st_mtime_ns))
+            except OSError:
+                snap.append(None)
+        root._write_snapshot = tuple(snap)
 
     def _foreign_write_seen(self) -> bool:
         """Did any watched file change since the last snapshot? 2-3 us per
@@ -2262,6 +2365,52 @@ class Connection:
     # wrapper connection runs (DDL, ATTACH, LOAD, PRAGMA, an unclassified SET, a
     # transaction's end, register, a foreign write) moves the catalog generation
     _CATALOG_NEUTRAL = ("INSERT", "UPDATE", "DELETE", "COPY", "ANALYZE", "VACUUM", "append", "BEGIN")
+
+    def _invalidate_names(self, why: str, names) -> None:
+        """§5.2: a statement that can change what a NAME binds to, and no table's
+        data. Every decision of the family goes (`_bump_catalog`); a resident set
+        stays — its data has not moved — unless an object of its table's name was
+        created or dropped, which a relation built earlier re-binds to when it
+        is read (measured on 1.5.6, 2.0.0, 2.0.1: a native relation reads a temp
+        table created under its table's name after it): those sets go, so the
+        relation's guard trips instead of answering from the old table."""
+        self._bump_catalog()
+        self._catalog_after = True
+        self._resnap_after = True
+        if names:
+            self._drop_sets_named(names)
+        self._log(f"{why}: what names mean may have changed — decisions dropped, resident data kept")
+
+    def _drop_sets_named(self, names) -> None:
+        """Drop the resident sets over tables called one of `names` ('*': all),
+        in the manager and in the extension; a join result uploaded as one set
+        reads several tables, so it goes whenever any set does."""
+        names = {n for n in names if n}
+        tags = list(self._manager._sets) if hasattr(self._manager, "_sets") else []
+        if "*" in names:
+            hit = tags
+        else:
+            hit = [t for t in tags if t.startswith("gpudb:v1:") and len(t.split(":")) > 5
+                   and (t.split(":")[4].lower() in names or t.split(":")[4] in names)]
+            if hit:
+                hit += [t for t in tags if ":joinu-" in t]
+        if not hit:
+            return
+        if "*" in names:
+            prefixes = {None}
+        else:
+            prefixes = {":".join(t.split(":")[:6]) for t in hit}
+        for p in prefixes:
+            if p is None:
+                self._manager.invalidate(None)
+                q = "gpudb:v1"
+            else:
+                self._manager.invalidate(prefix=p)
+                q = p
+            try:
+                self._raw.execute("SELECT gpu_invalidate(?)", [q]).fetchall()
+            except Exception:
+                _interrupt.raise_if_interrupt()
 
     def _invalidate_all(self, why: str) -> None:
         # §4.4: a packed decision's set is named after its bounds; the decisions go
@@ -2645,7 +2794,10 @@ class Connection:
         if stmts is None:
             self._last.reason = "error"
             return query
-        non_select = [s for s in stmts if not (_classify.is_select(s) or _classify.is_explain(s))]
+        # a plain EXPLAIN runs nothing; an EXPLAIN ANALYZE runs what it explains
+        non_select = [s for s in stmts if not (_classify.is_select(s) or
+                                               (_classify.is_explain(s) and not _classify.strip_explain(s.query)[0]
+                                                .upper().rstrip().endswith("ANALYZE")))]
         for s in non_select:
             if _classify.is_transaction(s):
                 self._tx_open = _classify.transaction_opens(s)
@@ -2658,8 +2810,27 @@ class Connection:
                 # depends on it, at the next statement that reads it
                 self._on_set(kind, s.query)
                 continue
-            # a BEGIN changes no name's meaning (its COMMIT / ROLLBACK does)
-            self._invalidate_all("BEGIN" if _classify.is_transaction(s) and self._tx_open else s.type)
+            if _classify.is_transaction(s):
+                eff, objs = "data", set()
+            else:
+                eff, objs = _classify.effect(self._raw, s)
+            if eff in ("nothing", "names") and self._foreign_write_seen():
+                # the file snapshot is about to be retaken after this statement (it
+                # may write the file itself: a CHECKPOINT, an index, a catalog
+                # entry): a write by another connection before it is looked for first
+                self._invalidate_all("foreign write")
+                self._resnap_after = True
+                continue
+            if eff == "nothing":
+                # §5.2: no row, no name, no setting a decision reads moves; the
+                # database file may (a CHECKPOINT, an index), by this connection
+                self._resnap_after = True
+                continue
+            if eff == "names":
+                self._invalidate_names(s.type, objs)
+            else:
+                # a BEGIN changes no name's meaning (its COMMIT / ROLLBACK does)
+                self._invalidate_all("BEGIN" if _classify.is_transaction(s) and self._tx_open else s.type)
             if s.type in ("SET", "VARIABLE_SET", "ATTACH", "DETACH", "PRAGMA", "LOAD"):
                 self._refresh_after = True      # settings change when it has RUN
                 self._bump_after = self._bump_after or self._family_visible(s.query)
@@ -2945,7 +3116,7 @@ class Connection:
                         # column take that name over once the arm is folded?
                         key = (bt.get("catalog_name") or "", bt.get("schema_name") or "", bt.get("table_name") or "")
                         if key not in seen_cols:
-                            ident, _why = _resolve.resolve(self._raw, *key)
+                            ident, _why = self._resolve_table(*key)
                             seen_cols[key] = (None if ident is None else
                                               {_rewrite.ident_fold(c) for c in ident.columns})
                         return seen_cols[key]
@@ -3157,6 +3328,7 @@ class Connection:
         `_settings` may be from before a change made where the wrapper does not
         look), with the settings it depends on recorded on it (§5.11)."""
         self._decision_lane_names = set()
+        self._decision_dbs = set()
         d = self._decide(sql, inner_out=inner_out)
         self._decision_settings(d, sql)
         # The values `_settings` holds may be from before a change made where the
@@ -3170,6 +3342,7 @@ class Connection:
             self._refresh_settings()
             self._prune_decisions()
             self._decision_lane_names = set()
+            self._decision_dbs = set()
             d = self._decide(sql, inner_out=inner_out)
             self._decision_settings(d, sql)
         d.timing_gen = self._root()._timing_gen
@@ -3788,7 +3961,7 @@ class Connection:
     def _lower_join(self, tree: str) -> "_join.Lowered":
         return _join.lower(
             tree,
-            lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t),
+            lambda c, sch, t: self._resolve_table(c, sch, t),
             lambda ident: _one(self._raw.execute(f"SELECT count(*) FROM {ident.fqn}"))[0],
             self._is_unique)
 
@@ -4119,7 +4292,7 @@ class Connection:
             ft = ((j.get("statements") or [{}])[0].get("node") or {}).get("from_table") or {}
             if ft.get("type") != "BASE_TABLE":
                 raise _rewrite.Decline("shape", "from is not a base table")
-            ident, why = _resolve.resolve(self._raw, ft.get("catalog_name") or "", ft.get("schema_name") or "",
+            ident, why = self._resolve_table(ft.get("catalog_name") or "", ft.get("schema_name") or "",
                                           ft.get("table_name") or "")
             if ident is None:
                 raise _rewrite.Decline(why or "shape", "table")
@@ -4132,7 +4305,7 @@ class Connection:
                                 deserialize=self._expr_to_sql,
                                 describe=lambda ti, sql: self._expr_type(src, sql),
                                 function_ok=self._function_ok, identity=lambda ti: src,
-                                resolve_table=lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t),
+                                resolve_table=lambda c, sch, t: self._resolve_table(c, sch, t),
                                 env_of=lambda ti, sql: self._lane_env(src, sql))
         else:
             oa = _join.OUTER_ALIAS
@@ -4141,7 +4314,7 @@ class Connection:
                                 describe=lambda ti, sql: self._expr_type(f"{idents[ti].fqn} AS {oa}", sql),
                                 function_ok=self._function_ok,
                                 identity=lambda ti: idents[ti].fqn,
-                                resolve_table=lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t),
+                                resolve_table=lambda c, sch, t: self._resolve_table(c, sch, t),
                                 sql_qualifier=oa, probe_qualifier=oa if low is None else "gpudb_j0",
                                 env_of=lambda ti, sql: self._lane_env(f"{idents[ti].fqn} AS {oa}", sql))
         return lw.lower(tree), lw.computed
@@ -4164,7 +4337,7 @@ class Connection:
     def _lower_join_upload(self, tree: str) -> "_join.LoweredUpload":
         low = _join.lower_upload(
             tree,
-            lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t),
+            lambda c, sch, t: self._resolve_table(c, sch, t),
             lambda ident: _one(self._raw.execute(f"SELECT count(*) FROM {ident.fqn}"))[0],
             lambda stmt: self._deserialize(stmt),
             self._validate_join_condition)
@@ -4687,7 +4860,7 @@ class Connection:
             self._log(f"rewrite error: {e}")
             return Decision(False, "error", why=str(e)[:160])
         if low is None:
-            ident, why = _resolve.resolve(self._raw, plan.catalog, plan.schema, plan.table)
+            ident, why = self._resolve_table(plan.catalog, plan.schema, plan.table)
             if ident is None:
                 return Decision(False, why)
             columns, probe_from = ident.columns, ident.fqn

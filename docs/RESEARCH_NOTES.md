@@ -7828,6 +7828,69 @@ equality differs by version (`1 month -1 day` = `29 days` on 2.x, not on
 620 random pairs on each of 1.5.6, 2.0.0 and 2.0.1. The quick gate on 2.0.1
 with exact comparison elsewhere: 0 NEW.
 
+## 2026-11-27 — Attached databases, and what a statement that is not a SELECT invalidates
+
+A second independent review found two holes in what the wrapper watches.
+
+**Attached databases.** The file watch (§5.9) covered the files attached when
+the root last looked. A file ATTACHed through a cursor was never watched, so a
+plain connection of the same instance could UPDATE it and the device kept
+answering the old sums; an attached in-memory database has no file at all;
+and a plain connection could DETACH the alias and ATTACH another database
+under it with the same row count, which the guard cannot tell apart (the last
+two in the published wrapper too). Now a table resolves for the device only
+where every write to it can be seen: the database `connect()` opened, or an
+attached DuckDB database in a local file, whose file joins the family's watch
+list whoever attached it (a file watched before keeps its snapshot). An
+attached in-memory database or another storage declines with reason
+`attached`. And what is attached under the alias is part of the decision: the
+database's identity (`database_oid | path | type`; a re-ATTACH, even of the
+same file, gives a new oid) is read with the settings before every statement
+on the device, about 200 µs on 2.0.1 and 100 on 1.5.6, and only for a
+statement over an attached database. Open: the database `connect()` opened
+DETACHed by a plain connection and another attached under its name — DuckDB
+allows it, and reading its identity would cost every statement those 200 µs;
+an exact free signal would be the extension's guard comparing the table's
+catalog oid.
+
+**What a non-SELECT invalidates.** Every statement that was not a SELECT
+dropped every resident set, so a `sql()` relation built before a `PRAGMA
+version`, a `CREATE TEMP TABLE`, a `SET VARIABLE` or a `CHECKPOINT` raised
+`GPUDB_STALE` on its first read although nothing it reads had moved. A native
+relation re-binds on every read (measured on 1.5.6, 2.0.0 and 2.0.1): on its
+own connection it follows a temp table created under its table's name, a
+search_path or a USE to another table of that name, a replaced or recreated
+table and `SET default_order`; a macro, a pragma, a checkpoint or a variable
+leave it as it was. So statements are now classified by what they can change
+(`_classify.effect`): a table's data drops every set, as before; what a name
+binds to drops the decisions and only the sets of a table an object of the
+same name could now shadow (and every set when a USE or a search_path moves
+where an unqualified name is looked up); `SET VARIABLE` drops nothing now, so
+the settings test that pinned it dropping everything pins an unclassified
+setting instead;
+nothing (read-only pragmas, CHECKPOINT, VACUUM, EXPORT, COPY … TO, CREATE
+INDEX, COMMENT ON, PREPARE, SET VARIABLE, a plain EXPLAIN) drops nothing. A
+relation built before such a statement now reads as natively; one built
+before a change of data, or of what its name binds to, still trips its guard
+(the relation re-read class, known-open by decision). DuckDB's statement
+type is coarse (`CHECKPOINT` and `CALL dbgen()` are both CALL, `PRAGMA
+version` is PRAGMA on 2.0 and SELECT on 1.5), so the text decides within a
+type and what it does not settle counts as a change of data. One more defect
+was found on the way: an `EXPLAIN ANALYZE UPDATE` was taken for a read, so
+the sets kept answering from the rows before the UPDATE it ran; it is now the
+change of data it is.
+
+**The gate** has a generator class per area of the second review: statement
+kinds compared by description, rows and a following fetchone; a pending
+result across a routed statement; a relation read once after each kind of
+non-SELECT, on the connection and on a cursor; tables and columns named
+`interrupt_log`, `GPUDB_STALE` and `constant`; an attached database written
+by a plain connection of the instance and swapped under its alias; and a
+relation write on an unrelated database, which must not cost the device. On
+this tree the pending-result class fails (the wrapper's `sql()` routing
+discards a pending `execute()` result where native raises); its fix is on
+another branch.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:
