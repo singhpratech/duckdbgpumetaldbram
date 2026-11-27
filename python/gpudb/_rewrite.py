@@ -176,6 +176,7 @@ class Plan:
     term_types: Dict[str, str] = field(default_factory=dict)   # WHERE column -> the type DuckDB compares it as
     term_bounds: Dict[str, Tuple] = field(default_factory=dict)  # WHERE column -> zone-map (min, max)
     bounds_used: bool = False          # a literal was admitted on those bounds (a BIGINT against a DOUBLE)
+    literals_bound: bool = False       # a WHERE literal was resolved by DuckDB's own binding (_bind_literals)
     topk_pay: int = 0
     # §4.12: the statement has no GROUP BY. The split hands the matcher a
     # constant key so it reads as a GROUP BY; make_global() then strips it —

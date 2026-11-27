@@ -8,6 +8,7 @@ anything that is not a SELECT or an EXPLAIN invalidates every resident set
 and clears the resolution cache before it runs.
 """
 from __future__ import annotations
+from . import _interrupt
 
 import re
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ def split(con, text: str) -> Optional[List[Stmt]]:
     try:
         parts = con.extract_statements(text)
     except Exception:
+        _interrupt.raise_if_interrupt()
         return None
     return [Stmt(type=p.type.name, query=p.query) for p in parts]
 

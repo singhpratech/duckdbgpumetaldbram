@@ -2471,6 +2471,17 @@ def run():
     overload_checks()
     rewrite_error_checks()
     budget_checks()
+    settings_checks()
+    settings_lane_checks()
+    settings_cost_checks()
+    cursor_capability_checks()
+    family_decision_checks()
+    identifier_case_checks()
+    expression_depth_checks()
+    function_audit_checks()
+    catalog_lane_checks()
+    set_drop_checks()
+    cross_cursor_checks()
     return report()
 
 
@@ -5839,6 +5850,1069 @@ CREATE TABLE dci AS SELECT i::INTEGER AS k, (i % 4)::INTEGER AS grp FROM range(5
     check(uploaded > 0, f"uploaded join: the pairs above do reach the uploaded-join form ({uploaded} of {len(seq)})")
     ref.close()
     con.close()
+
+    # 6. a device key join whose dictionary key is also a WHERE column, count(*) only (gate
+    #    e1c7dd45a357): the joined set lost its BIGINT predicate lane, execute() fell back and
+    #    the sql() relation raised at fetch time
+    jsetup = """
+CREATE TABLE fjk AS SELECT (i % 300)::INTEGER AS k300, ((i % 977) / 100.0)::DECIMAL(15,2) AS d152,
+  ((i % 977) / 100.0)::DECIMAL(4,1) AS d41, 's' || (i % 50)::VARCHAR AS s, (i % 97)::BIGINT AS v FROM range(20000) r(i);
+CREATE TABLE djk AS SELECT i::INTEGER AS id, 'n' || (i % 7)::VARCHAR AS name FROM range(300) r(i);
+"""
+    con = fresh()
+    con.execute(jsetup)
+    ref = duckdb.connect()
+    ref.execute(jsetup)
+    for key, w in (("d152", "d152 IN (2.56, 0.01)"), ("d41", "d41 > 5"), ("d152, s", "d152 < 3 AND s <> 's1'")):
+        for agg in ("count(*)", "count(*), sum(v)"):
+            q = f"SELECT {key}, {agg} FROM fjk JOIN djk d ON fjk.k300 = d.id WHERE {w} GROUP BY {key} ORDER BY {key}"
+            want = ref.execute(q).fetchall()
+            for path in ("execute", "sql"):
+                con._cache.clear()
+                if hasattr(con, "_shared"):
+                    con._root()._shared.clear()       # a decision of its own, not the family's
+                try:
+                    got = con.sql(q).fetchall() if path == "sql" else con.execute(q).fetchall()
+                except Exception as e:                  # noqa: BLE001
+                    got = f"raised {type(e).__name__}: {str(e)[:80]}"
+                lr = con.last_rewrite()
+                check(got == want and lr["rewritten"] and not lr["fallback"],
+                      f"join, dictionary key in the WHERE ({key}; {agg}; {path}): on the device with native's rows "
+                      f"({lr['reason'] or lr['detail'][:40]}; {str(got)[:60]})")
+    ref.close()
+    con.close()
+
+    # 7. an interrupt is the user's at every helper query the wrapper makes while it routes
+    #    a statement (the big-table probe, resolution, serialize, DESCRIBE, statistics, the
+    #    extension's renderer, an eager upload ...): it reaches the caller as DuckDB's
+    #    InterruptException, and nothing the interrupted helper half-learned is kept — the
+    #    same statement right after is answered on the device with native's rows
+    isetup = """CREATE TABLE ti AS SELECT (i % 100)::INTEGER AS k, (i % 7)::INTEGER AS k2, (i % 97)::BIGINT AS v,
+  (i % 13)::DOUBLE AS d, DATE '2020-01-01' + (i % 400)::INTEGER AS dt, (i % 5)::FLOAT AS f FROM range(20000) r(i)"""
+    iqs = ["SELECT k, sum(v) FROM ti WHERE d > 3.5 GROUP BY k",
+           "SELECT k, k2, count(*), sum(v) FROM ti WHERE f > 0.1 GROUP BY k, k2",
+           "SELECT sum(v), count(*) FROM ti WHERE d < 2e0",
+           "SELECT k, count_if(d > 5) FROM ti GROUP BY k ORDER BY 2 DESC, k LIMIT 5",
+           "SELECT dt, count(*) FROM ti GROUP BY dt ORDER BY dt"]
+
+    class _Injector:
+        """The wrapper's raw connection, with the Nth execute() of one statement
+        raising what con.interrupt() raises there."""
+        def __init__(self, raw):
+            self._r, self.n, self.at, self.hit = raw, -1, None, None
+
+        def execute(self, sql, *a, **kw):
+            self.n += 1
+            if self.at is not None and self.n == self.at:
+                self.hit = sql
+                raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+            return self._r.execute(sql, *a, **kw)
+
+        def __getattr__(self, k):
+            return getattr(self._r, k)
+
+    iref = duckdb.connect()
+    iref.execute(isetup)
+    swallowed, lasting, points = [], [], 0
+    for q in iqs:
+        want = sorted(iref.execute(q).fetchall())
+        for n_at in range(0, 200):
+            icon = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            icon.execute(isetup)
+            inj = _Injector(icon._raw)
+            icon._raw = inj
+            inj.n, inj.at = -1, n_at
+            try:
+                got = sorted(icon.execute(q).fetchall())
+                raised = False
+            except duckdb.InterruptException:
+                raised = True
+            inj.at = None
+            if inj.hit is None:                  # past the last helper query: the statement ran whole
+                icon.close()
+                break
+            points += 1
+            if not raised:
+                swallowed.append((q, n_at, inj.hit[:70]))
+            after = sorted(icon.execute(q).fetchall())
+            lr = icon.last_rewrite()
+            if after != want or not lr["rewritten"]:
+                lasting.append((q, n_at, inj.hit[:70], lr["reason"]))
+            icon.close()
+    iref.close()
+    for x in swallowed[:5]:
+        print("     swallowed:", x)
+    for x in lasting[:5]:
+        print("     lasting:", x)
+    check(points > 100 and not swallowed,
+          f"interrupt at every helper query: reaches the caller ({len(swallowed)} swallowed of {points} points)")
+    check(not lasting, f"interrupt at every helper query: nothing half-learned is kept, the next run is on the device "
+                       f"with native's rows ({len(lasting)} of {points} points)")
+
+
+SETTINGS_SETUP = """
+CREATE TABLE st AS SELECT (i % 40)::BIGINT AS k,
+       CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::BIGINT END AS kn,
+       (i % 97)::BIGINT AS v,
+       (CASE WHEN i % 600 < 300 THEN 'k' ELSE 'K' END) || (i % 300)::VARCHAR AS s,
+       (i % 5)::DOUBLE AS x,
+       'ab' || (i % 11)::VARCHAR AS r,
+       (i % 5)::VARCHAR AS sv
+FROM range(200000) t(i);
+CREATE TABLE sc AS SELECT (i % 7)::BIGINT AS "Kk", (i % 97)::BIGINT AS "Val" FROM range(200000) t(i);
+CREATE SCHEMA s3;
+CREATE TABLE s3.sp AS SELECT k, v + 1 AS v FROM main.st;
+"""
+
+
+def _known_setting(name):
+    try:
+        duckdb.connect().execute(f"SELECT current_setting('{name}')").fetchall()
+        return True
+    except duckdb.Error:
+        return False
+
+
+def _answer(cur, sql):
+    """(rows, column names) — or the class of the error DuckDB raised."""
+    try:
+        res = cur.execute(sql)
+        names = [d[0] for d in res.description]
+        return res.fetchall(), names
+    except duckdb.Error as e:
+        return ("error", type(e).__name__), None
+
+
+def _folded(rows):
+    """A GROUP BY under NOCASE keeps whichever spelling of a key it met first,
+    so two native runs can disagree on 'k5' against 'K5'. The rows are compared
+    with the key case-folded and in a fixed order; the group count and the
+    aggregates stay exact."""
+    if isinstance(rows, tuple):
+        return rows
+    return sorted((str(r[0]).lower(),) + tuple(r[1:]) for r in rows)
+
+
+def settings_checks():
+    """§5.11: a rewritten statement is answered under the settings in force
+    on its connection at that moment — however they were changed.
+
+    Several DuckDB settings are database-wide (a plain SET on one connection
+    moves them for every connection of the database: default_collation,
+    default_order, default_null_order, old_implicit_casting), and every
+    setting can be moved for every connection that has no session value of
+    its own by SET GLOBAL. Each case below changes one setting in one way —
+    the wrapper's own cursor, a sibling cursor (`con.cursor()`), SET GLOBAL
+    from a sibling, RESET from a sibling, a plain duckdb cursor on the same
+    database (`con._raw.cursor()`), and the wrapper's own DuckDB connection
+    behind its back (`con._raw`) — after the statement was decided and its
+    sets built, then runs the statement again (and with new literals) and
+    compares it with DuckDB under the setting now in force: rows, column
+    names, or the error DuckDB raises."""
+    print("== settings in force: every way of changing them, every shape they move")
+    probe = fresh()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("settings in force: needs the exact path on a GPU backend")
+        return
+    v1 = duckdb.__version__.startswith("1.")
+    SHARED = ("same", "sibling", "global", "reset", "raw_cursor", "raw_self")
+    LOCAL = ("same", "global", "reset", "raw_cursor", "raw_self")
+    EXACT, NOCASE = "exact", "nocase"
+    # shapes that are not rewritten under every starting value on every DuckDB
+    # version (2.0 raises on a division by zero where 1.5 returns NULL or inf)
+    MAY_DECLINE = {"ieee_floating_point_ops", "error_on_division_by_zero"}
+    cases = [
+        # (setting, start value or None, new value, shared?, ways, [(template, literals, compare)])
+        ("default_collation", None, "'nocase'", True, SHARED, [
+            ("SELECT s, count(*) AS c, sum(v) AS sv FROM st GROUP BY s ORDER BY s", (None,), NOCASE),
+            ("SELECT s, sum(v) AS sv FROM st WHERE v < {} GROUP BY s ORDER BY s", (50, 60), NOCASE)]),
+        ("default_order", None, "'DESC'", True, SHARED, [
+            ("SELECT k, sum(v) AS sv FROM st GROUP BY k ORDER BY k", (None,), EXACT),
+            ("SELECT k, sum(v) AS sv FROM st WHERE v < {} GROUP BY k ORDER BY k LIMIT 3", (50, 60), EXACT)]),
+        ("default_null_order", None, "'NULLS_FIRST'", True, SHARED, [
+            ("SELECT kn, sum(v) AS sv FROM st GROUP BY kn ORDER BY kn", (None,), EXACT),
+            ("SELECT kn, count(*) AS c FROM st WHERE v < {} GROUP BY kn ORDER BY kn LIMIT 3", (50, 60), EXACT)]),
+        ("integer_division", None, "true", False, LOCAL, [
+            ("SELECT k, count(*) AS c FROM st WHERE v / 2 = {} GROUP BY k ORDER BY k", (3, 4), EXACT)]),
+        ("ieee_floating_point_ops", None, "false", False, LOCAL, [
+            ("SELECT k, count(*) AS c FROM st WHERE (x / 0) IS NULL AND v < {} GROUP BY k ORDER BY k",
+             (50, 60), EXACT)]),
+        ("preserve_identifier_case", None, "false", False, LOCAL, [
+            ('SELECT "Kk", sum("Val") AS Total FROM sc WHERE "Val" < {} GROUP BY "Kk" ORDER BY "Kk"',
+             (50, 60), EXACT),
+            ('SELECT "Kk", sum("Val") FROM sc GROUP BY "Kk" ORDER BY "Kk"', (None,), EXACT)]),
+        # a name that resolves only through the search path: once it no longer
+        # does, DuckDB's answer is a catalog error (a name found in two places
+        # is never rewritten at all — reason 'ambiguous')
+        ("search_path", "'s3'", "'main'", False, ("same", "raw_self"), [
+            ("SELECT k, sum(v) AS sv FROM sp WHERE v < {} GROUP BY k ORDER BY k", (50, 60), EXACT)]),
+    ]
+    if _known_setting("error_on_division_by_zero"):
+        # built while the database returns NULL for a division by zero, asked
+        # once it raises: DuckDB's answer is the error
+        # (an integer division: a DOUBLE one is inf under ieee_floating_point_ops)
+        cases.append(("error_on_division_by_zero", "false", "true", False, LOCAL, [
+            ("SELECT k, count(*) AS c FROM st WHERE (v // 0) IS NULL AND v < {} GROUP BY k ORDER BY k",
+             (50, 60), EXACT)]))
+    if _known_setting("regex_match_operator_semantics"):
+        cases.append(("regex_match_operator_semantics", None, "'full'", False, LOCAL, [
+            ("SELECT k, count(*) AS c FROM st WHERE r ~ 'b1' AND v < {} GROUP BY k ORDER BY k", (50, 60), EXACT)]))
+    if _known_setting("old_implicit_casting"):        # 2.0 accepts it without listing it, still database-wide
+        cases.append(("old_implicit_casting", "true", "false", True, SHARED, [
+            # length(BIGINT) binds only through the implicit cast to VARCHAR
+            ("SELECT k, sum(v) AS sv FROM st WHERE length(k) = {} GROUP BY k ORDER BY k", (1, 2), EXACT)]))
+
+    def change(con, way, name, value, shared):
+        if way == "same":
+            con.execute(f"SET {name} = {value}")
+        elif way == "sibling":
+            con.cursor().execute(f"SET {name} = {value}")
+        elif way == "global":
+            con.cursor().execute(f"SET GLOBAL {name} = {value}")
+        elif way == "reset":
+            con.cursor().execute(f"RESET {name}" if shared else f"RESET GLOBAL {name}")
+        elif way == "raw_cursor":
+            con._raw.cursor().execute(f"SET {name} = {value}" if shared else f"SET GLOBAL {name} = {value}")
+        elif way == "raw_self":
+            con._raw.execute(f"SET {name} = {value}")
+
+    for name, start, new, shared, ways, shapes in cases:
+        for way in ways:
+            con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            con.execute(SETTINGS_SETUP)
+            first = new if way == "reset" else start
+            if first is not None:
+                # search_path has no global value: it is set for the connection
+                con.execute(f"SET {name} = {first}" if name == "search_path" else f"SET GLOBAL {name} = {first}")
+            label = f"settings/{name}/{way}"
+            device_before = False
+            for tmpl, lits, mode in shapes:
+                sql = tmpl.format(lits[0])
+                for _ in range(2):
+                    got, names = _answer(con, sql)
+                    device_before = device_before or con.last_rewrite()["rewritten"]
+                want, want_names = _answer(con._raw, sql)
+                norm = _folded if mode == NOCASE else (lambda r: r)
+                check(norm(got) == norm(want) and names == want_names,
+                      f"{label}: before the change, native's answer ({sql[:60]})")
+            # (a reset case starts under the changed value, and NOCASE / folded
+            # names decline: the device takes over only after the RESET)
+            if device_before or (way == "reset" and name in ("default_collation", "preserve_identifier_case",
+                                                                "old_implicit_casting")):
+                check(True, f"{label}: the device answered before the change (the path under test ran)")
+            elif name in MAY_DECLINE:
+                skip(f"{label}: not rewritten before the change on DuckDB {duckdb.__version__} "
+                     f"(nothing resident to go stale; the answers are still compared)")
+            else:
+                check(False, f"{label}: the device answered before the change (the path under test ran)")
+            change(con, way, name, new, shared)
+            for tmpl, lits, mode in shapes:
+                norm = _folded if mode == NOCASE else (lambda r: r)
+                for lit in lits:
+                    sql = tmpl.format(lit)
+                    for run_no in (1, 2):
+                        got, names = _answer(con, sql)
+                        lr = con.last_rewrite()
+                        want, want_names = _answer(con._raw, sql)
+                        ok = norm(got) == norm(want) and names == want_names
+                        check(ok, f"{label}: after the change, run {run_no}, literal {lit}: native's answer "
+                                  f"({'rewritten' if lr['rewritten'] else lr['reason']}; {sql[7:60]})"
+                              + ("" if ok else f" got {str(got)[:80]} {names} want {str(want)[:80]} {want_names}"))
+            con.close()
+
+    # the resident sets are built on the manager's own cursor in background
+    # mode: a lane computed there under the database's setting must not answer
+    # a connection that overrides it for itself (DuckDB 1.5: ieee_floating_point_ops
+    # makes x / 0 NULL instead of inf), nor any connection once the database's
+    # setting has moved under the set
+    lane = ([("ieee_floating_point_ops", None, "false",
+              "SELECT k, count(*) AS c FROM st WHERE (x / 0) IS NULL GROUP BY k ORDER BY k")] if v1 else []) + (
+        [("error_on_division_by_zero", "false", "true",
+          "SELECT k, count(*) AS c FROM st WHERE (v // 0) IS NULL GROUP BY k ORDER BY k")]
+        if _known_setting("error_on_division_by_zero") else [])
+    for name, start, new, sql in lane:
+        for way in ("same", "raw_cursor"):
+            con = gpudb.connect(floor_rows=0, thresholds=False)       # background residency
+            con._manager.quiet_ms = 0          # no back-off for a busy machine
+            con.execute(SETTINGS_SETUP)
+            if start is not None:
+                con.execute(f"SET GLOBAL {name} = {start}")
+            label = f"settings/background/{name}/{way}"
+            if way == "raw_cursor":
+                rewritten = False
+                for _ in range(80):
+                    got, _n = _answer(con, sql)
+                    if con.last_rewrite()["rewritten"]:
+                        rewritten = True
+                        break
+                    time.sleep(0.1)
+                check(rewritten, f"{label}: the set became resident and answered before the change")
+                con._raw.cursor().execute(f"SET GLOBAL {name} = {new}")
+            else:
+                con.execute(f"SET {name} = {new}")
+            for i in range(30):
+                got, _n = _answer(con, sql)
+                lr = con.last_rewrite()
+                want, _n = _answer(con._raw, sql)
+                if got != want:
+                    break
+                if i > 3 and not lr["rewritten"] and lr["reason"] != "not_resident":
+                    break
+                time.sleep(0.1)
+            check(got == want, f"{label}: native's answer after the change "
+                               f"({'rewritten' if lr['rewritten'] else lr['reason']}; got {str(got)[:60]} "
+                               f"want {str(want)[:60]})")
+            if way == "same":
+                # its own value is part of its lanes' names: the lanes are built
+                # under it (or, where DuckDB raises, the statement raises)
+                check(lr["rewritten"] or isinstance(want, tuple) or lr["reason"] == "not_resident",
+                      f"{label}: a connection overriding a lane setting for itself gets lanes built under "
+                      f"its own value ({lr['reason'] or 'rewritten'}: {lr['detail'][:90]})")
+            con.close()
+
+    # A sibling's SET moves the generation: the other cursor re-reads before
+    # its next statement and pays no read of its own while nothing moves.
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(SETTINGS_SETUP)
+    a, b = con.cursor(), con.cursor()
+    q = "SELECT k, sum(v) AS sv FROM st GROUP BY k ORDER BY k"
+    a.execute(q).fetchall()
+    a.execute(q).fetchall()
+    b.execute("SET default_order = 'DESC'")
+    got = a.execute(q).fetchall()
+    check(got == con._raw.execute(q).fetchall() and got[0][0] == 39,
+          f"settings: a sibling's SET default_order reaches the other cursor ({got[:2]})")
+    # a cursor reads its own settings when it is made: the parent's session-only
+    # value is not the cursor's
+    con.execute("SET integer_division = true")
+    c = con.cursor()
+    q2 = "SELECT k, count(*) AS c FROM st WHERE v / 2 = 3 GROUP BY k ORDER BY k"
+    got = c.execute(q2).fetchall()
+    check(got == c._raw.execute(q2).fetchall(),
+          "settings: a new cursor does not inherit its parent's session-only integer_division")
+    con.close()
+
+
+def settings_lane_checks():
+    """§5.11, the lanes DuckDB computes: their VALUES depend on settings too,
+    and a set built under one value must never answer under another.
+
+    - `list_sort` inside a lane follows default_order / default_null_order;
+    - a scalar subquery lane raises or not by scalar_subquery_error_on_multiple_rows
+      — a statement DuckDB answers with an error must raise;
+    - the part of a rewritten statement DuckDB evaluates itself (the outer part of
+      a nested rewrite) binds TimeZone, and must not be a plan prepared under the
+      old zone;
+    - under lock_configuration the upload cursor may not SET anything, and a set
+      whose settings already match must still upload.
+
+    Each change is made where the wrapper does not see it as well as where it
+    does, in both residency modes."""
+    print("== settings in force: lane values, raising subqueries, prepared plans, a locked configuration")
+    probe = fresh()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("settings and lanes: needs the exact path on a GPU backend")
+        return
+    setup = SETTINGS_SETUP + """
+CREATE TABLE dup AS SELECT (i % 40)::BIGINT AS k, 50::BIGINT AS w FROM range(80) t(i);
+CREATE TABLE dz AS SELECT i::BIGINT AS k FROM range(40) t(i);
+"""
+
+    def conn(mode):
+        con = gpudb.connect(residency=mode, floor_rows=0, thresholds=False)
+        con._manager.quiet_ms = 0          # no back-off for a busy machine: the test waits on the set, not the load
+        con.execute(setup)
+        return con
+
+    def until_rewritten(con, sql, tries=150):
+        for _ in range(tries):
+            _answer(con, sql)
+            if con.last_rewrite()["rewritten"]:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def compare(con, sql, label, mode, expect_device=False):
+        got, names = _answer(con, sql)
+        lr = con.last_rewrite()
+        want, want_names = _answer(con._raw, sql)
+        ok = got == want and names == want_names
+        check(ok, f"{label} [{mode}]: native's answer ({'rewritten' if lr['rewritten'] else lr['reason']})"
+                  + ("" if ok else f" got {str(got)[:90]} want {str(want)[:90]}"))
+        return lr
+
+    lane_sql = [
+        "SELECT k, count(*) AS c FROM st WHERE list_sort([CASE WHEN v < 3 THEN NULL ELSE v END, k])[1] IS NULL "
+        "GROUP BY k ORDER BY k ASC",
+        "SELECT k, count(*) AS c FROM st WHERE list_sort([v, k])[1] < 20 GROUP BY k ORDER BY k ASC",
+        "SELECT list_sort([v, k])[1] AS m, count(*) AS c FROM st GROUP BY m ORDER BY m ASC",
+    ]
+    ways = {
+        "root SET SESSION": lambda con, n, v: con.execute(f"SET SESSION {n} = {v}"),
+        "plain cursor SET": lambda con, n, v: con._raw.cursor().execute(f"SET {n} = {v}"),
+        "sibling SET GLOBAL": lambda con, n, v: con.cursor().execute(f"SET GLOBAL {n} = {v}"),
+    }
+    for mode in ("eager", "background"):
+        for name, value in (("default_order", "'DESC'"), ("default_null_order", "'NULLS_FIRST'")):
+            for way, do in ways.items():
+                con = conn(mode)
+                label = f"settings/lane/{name}/{way}"
+                before = [until_rewritten(con, q) for q in lane_sql]
+                check(all(before), f"{label} [{mode}]: the lanes were resident and answered before the change")
+                do(con, name, value)
+                for q in lane_sql:
+                    compare(con, q, label + " first run", mode)
+                    until_rewritten(con, q)
+                    lr = compare(con, q, label + " once resident again", mode)
+                    check(lr["rewritten"], f"{label} [{mode}]: back on the device under the new value "
+                                           f"({lr['reason']})")
+                con.close()
+
+    # A scalar subquery lane over a table with duplicate keys: NULL-free and
+    # answered while the setting is off, an error once it is on.
+    q = "SELECT k, count(*) AS c FROM st WHERE v > (SELECT w FROM dup WHERE dup.k = st.k) GROUP BY k ORDER BY k"
+    for mode in ("eager", "background"):
+        for way in ("root SET SESSION", "plain cursor SET GLOBAL"):
+            con = conn(mode)
+            con.execute("SET GLOBAL scalar_subquery_error_on_multiple_rows = false")
+            label = f"settings/scalar_subquery_error_on_multiple_rows/{way}"
+            check(until_rewritten(con, q), f"{label} [{mode}]: the subquery lane answered before the change")
+            if way == "root SET SESSION":
+                con.execute("SET SESSION scalar_subquery_error_on_multiple_rows = true")
+            else:
+                con._raw.cursor().execute("SET GLOBAL scalar_subquery_error_on_multiple_rows = true")
+            for i in range(3):
+                got, _n = _answer(con, q)
+                want, _n = _answer(con._raw, q)
+                check(isinstance(want, tuple) and got == want,
+                      f"{label} [{mode}] run {i + 1}: DuckDB's error, not rows ({str(got)[:70]})")
+                time.sleep(0.1)
+            con.close()
+
+    # The outer part of a nested rewrite is DuckDB's own SQL: what it binds under
+    # TimeZone must follow the zone in force, never a plan prepared under the old one.
+    tz = ["SELECT x.k, x.s, (TIMESTAMPTZ '2020-01-01 00:00:00+00')::VARCHAR AS t "
+          "FROM (SELECT k, sum(v) AS s FROM st GROUP BY k) x ORDER BY x.k LIMIT 2",
+          "SELECT o.k, x.s, CAST(o.ts AS VARCHAR) AS t FROM (SELECT k, TIMESTAMPTZ '2020-01-01 00:00:00+00' "
+          "+ to_days(k::INT) AS ts FROM dz) o JOIN (SELECT k, sum(v) AS s FROM st GROUP BY k) x ON o.k = x.k "
+          "ORDER BY o.k LIMIT 2"]
+    for way in ("con._raw SET", "plain cursor SET GLOBAL"):
+        con = conn("eager")
+        con.execute("SET TimeZone = 'UTC'") if way == "con._raw SET" else None
+        for sql in tz:
+            for _ in range(4):
+                _answer(con, sql)
+            check(con.last_rewrite()["rewritten"], f"settings/TimeZone/{way}: the nested statement is rewritten")
+            if way == "con._raw SET":
+                con._raw.execute("SET TimeZone = 'Asia/Tokyo'")
+            else:
+                con._raw.cursor().execute("SET GLOBAL TimeZone = 'Asia/Tokyo'")
+            compare(con, sql, f"settings/TimeZone/{way}", "eager")
+            compare(con, sql, f"settings/TimeZone/{way} again", "eager")
+            if way == "con._raw SET":
+                con._raw.execute("SET TimeZone = 'UTC'")
+            else:
+                con._raw.cursor().execute("SET GLOBAL TimeZone = 'UTC'")
+        con.close()
+
+    # lock_configuration: nothing may be SET, and nothing needs to be — a plain
+    # set and a computed lane whose settings already match both upload
+    for q in ("SELECT k, count(*) AS c FROM st WHERE v < 50 GROUP BY k ORDER BY k",
+              "SELECT k, count(*) AS c FROM st WHERE v + 1 < 50 GROUP BY k ORDER BY k"):
+        con = conn("background")
+        con.execute("SET lock_configuration = true")
+        ok = until_rewritten(con, q)
+        lr = con.last_rewrite()
+        check(ok, f"settings/lock_configuration: the set uploads and answers ({lr['reason']} "
+                  f"{(lr.get('error') or '')[:80]})")
+        compare(con, q, "settings/lock_configuration", "background")
+        con.close()
+
+
+def settings_cost_checks():
+    """§5.11, what the settings machinery may NOT cost: a statement that ends
+    on DuckDB pays no settings read, a cursor costs nothing to make, a sibling's
+    SET is paid for only by a statement that reaches a decision, a session
+    override does not send a join or a computed lane to DuckDB, a database-wide
+    move of a lane setting leaves plain-column sets resident, and
+    preserve_identifier_case off declines only names that need quoting."""
+    print("== settings in force: what it costs and what it must not decline")
+    probe = fresh()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("settings cost: needs the exact path on a GPU backend")
+        return
+    setup = SETTINGS_SETUP + "CREATE TABLE dz AS SELECT i::BIGINT AS k, (i * 3)::BIGINT AS w FROM range(40) t(i);"
+    q = "SELECT k, count(*) AS c FROM st WHERE v < 50 GROUP BY k ORDER BY k"
+
+    # background, no idle window: the statement stays on DuckDB and reads nothing
+    con = gpudb.connect(floor_rows=0, thresholds=False)
+    con.execute(setup)
+    con._manager.idle_ms = 10 ** 9                     # never idle: the set cannot land
+    con.execute(q).fetchall()                          # first sighting: decided (one full read)
+    reads = []
+    for _ in range(3):
+        con.execute(q).fetchall()
+        lr = con.last_rewrite()
+        if not lr["rewritten"]:
+            reads.append(con._settings_ms)
+    check(reads and all(r == 0.0 for r in reads),
+          f"settings: a statement declined as not resident reads no settings ({reads})")
+    c = con.cursor()
+    check(c._settings is None, "settings: con.cursor() reads nothing when it is made")
+    c.execute("SELECT 1").fetchall()
+    check(c._settings is None and c._settings_ms == 0.0,
+          "settings: a statement that goes to DuckDB unexamined reads nothing either")
+    con.close()
+    # a sibling's SET is paid for at the next DECISION, not by SELECT 1, and a
+    # SET that changes nothing this cursor's decisions depend on keeps them —
+    # and their measured verdicts
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    a, b = con.cursor(), con.cursor()
+    qb = "SELECT k, sum(v) AS s FROM st GROUP BY k ORDER BY k"    # a shape a cursor rewrites
+    for _ in range(2):
+        b.execute(qb).fetchall()
+    kept = dict(b._cache)
+    a.execute("SET GLOBAL default_collation = ''")        # database-wide, and the value it already has
+    b.execute("SELECT 1").fetchall()
+    check(b._settings_ms == 0.0 and b._cache == kept,
+          f"settings: after a sibling's SET, SELECT 1 reads nothing and drops nothing "
+          f"({b._settings_ms:.3f} ms, {len(b._cache)} of {len(kept)} decisions)")
+    b.execute(qb).fetchall()
+    check(b.last_rewrite()["rewritten"] and all(b._cache.get(k) is d for k, d in kept.items()),
+          "settings: ... and the next decision finds the values unchanged and keeps every decision")
+    con.close()
+
+    # a session-only lane setting on the connection: joins and lanes no setting
+    # can change stay on the device (each under its own lane settings)
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    con.execute("SET integer_division = true")
+    for sql in ("SELECT st.k, sum(dz.w) AS s FROM st JOIN dz ON st.k = dz.k GROUP BY st.k ORDER BY st.k",
+                "SELECT k, sum(v) AS s FROM st WHERE v + 1 < 50 GROUP BY k ORDER BY k"):
+        for _ in range(3):
+            got, names = _answer(con, sql)
+        lr = con.last_rewrite()
+        want, want_names = _answer(con._raw, sql)
+        check(lr["rewritten"] and got == want and names == want_names,
+              f"settings: SET integer_division for the session keeps {sql[7:40]}... on the device "
+              f"({lr['reason'] or 'rewritten'})")
+    # preserve_identifier_case off: lower-case names are the same either way
+    con.execute("SET preserve_identifier_case = false")
+    for sql, device_ok in (("SELECT k, sum(v) AS s FROM st WHERE v < 50 GROUP BY k ORDER BY k", True),
+                           ("SELECT k, sum(v) FROM st WHERE v < 50 GROUP BY k ORDER BY k", True),
+                           ("SELECT k, sum(v) AS Total FROM st WHERE v < 50 GROUP BY k ORDER BY k", True),
+                           ('SELECT "Kk", sum("Val") AS t FROM sc WHERE "Val" < 50 GROUP BY "Kk" ORDER BY "Kk"', False)):
+        for _ in range(3):
+            got, names = _answer(con, sql)
+        lr = con.last_rewrite()
+        want, want_names = _answer(con._raw, sql)
+        check(got == want and names == want_names and lr["rewritten"] == device_ok,
+              f"settings: preserve_identifier_case off, {sql[7:44]}...: native's names, "
+              f"{'on the device' if device_ok else 'DuckDB answers'} ({lr['reason'] or 'rewritten'} {names})")
+    con.close()
+
+    # a database-wide move of a lane setting: the plain-column set stays resident
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    for _ in range(2):
+        con.execute(q).fetchall()
+    tag = con.last_rewrite()["tag"]
+    check(con.last_rewrite()["rewritten"] and con._manager.is_ready(tag), "settings: a plain-column set is resident")
+    st0 = con._manager.get(tag)
+    uploads = (st0.epoch, st0.attempts)
+    lane_q = "SELECT k, count(*) AS c FROM st WHERE v / 2 = 3 GROUP BY k ORDER BY k"
+    for _ in range(2):
+        con.execute(lane_q).fetchall()
+    con._raw.cursor().execute("SET GLOBAL integer_division = true")
+    for _ in range(2):
+        got = con.execute(lane_q).fetchall()          # the lane statement sees the move and is re-decided
+    check(got == con._raw.execute(lane_q).fetchall() and con.last_rewrite()["rewritten"],
+          f"settings: the computed lane is rebuilt under the new value ({con.last_rewrite()['reason'] or 'rewritten'})")
+    got = con.execute(q).fetchall()
+    lr = con.last_rewrite()
+    st1 = con._manager.get(tag)
+    check(lr["rewritten"] and got == con._raw.execute(q).fetchall() and (st1.epoch, st1.attempts) == uploads,
+          f"settings: SET GLOBAL integer_division from a plain cursor leaves the plain-column set resident, "
+          f"never dropped or uploaded again (epoch, attempts {uploads} -> {(st1.epoch, st1.attempts)})")
+    con.close()
+
+
+def _typed(cur, sql):
+    """(rows, [(name, type)]) — or the class of the error DuckDB raised. Every
+    settings check from here on compares names AND types, not only rows."""
+    try:
+        res = cur.execute(sql)
+        return res.fetchall(), [(d[0], str(d[1])) for d in res.description]
+    except duckdb.Error as e:
+        return ("error", type(e).__name__), None
+
+
+def _until_rewritten(con, sql, secs=20.0):
+    t_end = time.time() + secs
+    while True:
+        _typed(con, sql)
+        if con.last_rewrite()["rewritten"] or time.time() > t_end:
+            return con.last_rewrite()["rewritten"]
+        time.sleep(0.05)
+
+
+_CATALOG_SETUP = SETTINGS_SETUP + """
+CREATE TABLE dz AS SELECT i::BIGINT AS k, (i * 3)::BIGINT AS w FROM range(40) t(i);
+CREATE TABLE ta AS SELECT (i % 40)::BIGINT AS k, TIMESTAMP '2026-11-26 00:00:00' + INTERVAL (i % 100) HOUR AS ts
+FROM range(200000) t(i);
+"""
+
+
+def _device_con(mode="eager", setup=None):
+    con = gpudb.connect(residency=mode, floor_rows=0, thresholds=False)
+    con._manager.quiet_ms = 0          # no back-off for a busy machine: the test waits on the set, not the load
+    con.execute(setup or _CATALOG_SETUP)
+    return con
+
+
+def cursor_capability_checks():
+    """A cursor is a connection of the same database and extension: it has every
+    capability its parent probed. Before, a cursor copied the backend but not the
+    exact / join / store / global / narrow flags, and declined every WHERE,
+    min / max / avg, computed lane and join ("need the exact path")."""
+    print("== a cursor has its parent's capabilities")
+    con = _device_con()
+    c = con.cursor()
+    cc = c.cursor()
+    for f in __import__("gpudb.connection", fromlist=["x"]).Connection._CAPABILITIES:
+        check(getattr(c, f, None) == getattr(con, f, None) == getattr(cc, f, None),
+              f"cursor capabilities: {f} is the parent's ({getattr(con, f, None)!r} / {getattr(c, f, None)!r})")
+    if not (has_device(con) and getattr(con, "_exact", False)):
+        skip("cursor capabilities: needs the exact path on a GPU backend")
+        con.close()
+        return
+    for sql in ("SELECT k, sum(v) AS s FROM st WHERE v > 10 GROUP BY k ORDER BY k",
+                "SELECT k, min(v) AS a, max(v) AS b, avg(v) AS m FROM st GROUP BY k ORDER BY k",
+                "SELECT k % 7 AS m, count(*) AS c FROM st GROUP BY m ORDER BY m",
+                "SELECT st.k, sum(dz.w) AS s FROM st JOIN dz ON st.k = dz.k GROUP BY st.k ORDER BY st.k"):
+        for name, x in (("a cursor", c), ("a cursor's cursor", cc)):
+            for _ in range(2):
+                got = _typed(x, sql)
+            lr = x.last_rewrite()
+            check(lr["rewritten"] and got == _typed(x._raw, sql),
+                  f"cursor capabilities: {name} runs {sql[7:50]}... on the device, native's rows, names and types "
+                  f"({lr['reason'] or 'rewritten'}: {lr['detail'][:70]})")
+    con.close()
+
+
+def family_decision_checks():
+    """A fresh `con.cursor()` adopts the family's decision for a template — and
+    with it the measured verdict — where every setting the decision depends on
+    reads the same on the cursor, instead of deciding (and measuring) it again.
+    Before, a fresh cursor per statement decided every template from scratch and
+    ran a template the root had measured slower than DuckDB on the device
+    (pip 0.7.5: 8.4–11.2 ms against 4.7–6.0 ms native). A cursor with session
+    values of its own decides for itself; one with TEMP objects of its own
+    neither adopts nor publishes."""
+    print("== a fresh cursor adopts the family's decisions")
+    con = _device_con()
+    if not (has_device(con) and getattr(con, "_exact", False)):
+        skip("family decisions: needs the exact path on a GPU backend")
+        con.close()
+        return
+    q = "SELECT k, sum(v) AS s FROM st GROUP BY k ORDER BY k"
+    for _ in range(2):
+        con.execute(q).fetchall()
+    d = con._last_decision
+    c = con.cursor()
+    got = _typed(c, q)
+    check(c.last_rewrite()["rewritten"] and got == _typed(c._raw, q) and any(x is d for x in c._cache.values()),
+          f"family decisions: a fresh cursor adopts the root's decision and answers from the device "
+          f"({c.last_rewrite()['reason'] or 'rewritten'})")
+    check(c._big_tables is con._big_tables, "family decisions: a fresh cursor reads no table catalog of its own")
+    # a verdict the family measured holds on a fresh cursor
+    d.rewritten, d.reason, d.measured_declined = False, "threshold", True
+    c2 = con.cursor()
+    got = _typed(c2, q)
+    check(not c2.last_rewrite()["rewritten"] and c2.last_rewrite()["reason"] == "threshold" and got == _typed(c2._raw, q),
+          f"family decisions: a template the family measured slower stays on DuckDB on a fresh cursor "
+          f"({c2.last_rewrite()['reason'] or 'rewritten'})")
+    d.rewritten, d.reason, d.measured_declined = True, "", False
+    # a cursor's own session value: it decides for itself
+    lane = "SELECT k, count(*) AS c FROM st WHERE v / 2 = 3 GROUP BY k ORDER BY k"
+    for _ in range(2):
+        con.execute(lane).fetchall()
+    c3 = con.cursor()
+    c3.execute("SET SESSION integer_division = true")
+    for _ in range(2):
+        got = _typed(c3, lane)
+    check(got == _typed(c3._raw, lane) and got != _typed(con._raw, lane) and c3.last_rewrite()["rewritten"],
+          f"family decisions: a cursor with its own integer_division gets its own answer, from the device "
+          f"({c3.last_rewrite()['reason'] or 'rewritten'})")
+    # a cursor with a TEMP table of the same name: its own name, its own answer
+    c4 = con.cursor()
+    c4.execute("CREATE TEMP TABLE st AS SELECT k, v * 2 AS v FROM main.st WHERE k < 5")
+    for _ in range(2):
+        got = _typed(c4, q)
+    check(got == _typed(c4._raw, q) and not c4.last_rewrite()["rewritten"],
+          f"family decisions: a cursor's TEMP table shadowing the base table answers from it "
+          f"({c4.last_rewrite()['reason'] or 'rewritten'})")
+    got = _typed(con, q)
+    check(got == _typed(con._raw, q), "family decisions: ... and the root still answers from the base table")
+    c5 = con.cursor()
+    for _ in range(2):
+        got = _typed(c5, q)
+    check(got == _typed(c5._raw, q) and c5.last_rewrite()["rewritten"],
+          f"family decisions: a fresh cursor beside it answers from the base table on the device "
+          f"({c5.last_rewrite()['reason'] or 'rewritten'})")
+    con.close()
+
+
+def identifier_case_checks():
+    """§5.11: preserve_identifier_case decides the column names DuckDB gives.
+    Measured on 1.5.6 (a BOOLEAN) and 2.0.0 / 2.0.1 (true / false read back as
+    'preserve_case' / 'lowercase'; 'uppercase' is accepted too, and the value
+    keeps the spelling it was SET with): lower-case folding renames upper-case
+    aliases, upper-case folding renames lower-case aliases and function
+    arguments (`sum(v)` -> `sum(V)`, `AS m` -> `M`). The setting is read for
+    every decision; a statement whose names it changes declines (`settings`)
+    or is decided again, however the setting moved."""
+    print("== preserve_identifier_case: every value, every way of setting it")
+    probe = _device_con()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("identifier case: needs the exact path on a GPU backend")
+        return
+    v1 = duckdb.__version__.startswith("1.")
+    values = ["true", "false"] + ([] if v1 else ["'lowercase'", "'uppercase'", "'preserve_case'", "'LOWERCASE'",
+                                                  "'Uppercase'"])
+    lower_names = ["SELECT k, sum(v) FROM st GROUP BY k ORDER BY k",
+                   "SELECT k % 7 AS m, count(*) AS n FROM st GROUP BY m ORDER BY m",
+                   "SELECT sum(v) AS s FROM st WHERE k < 3",
+                   "SELECT st.k, sum(dz.w) AS w FROM st JOIN dz ON st.k = dz.k GROUP BY st.k ORDER BY st.k"]
+    upper_names = ['SELECT "Kk", sum("Val") AS Total FROM sc GROUP BY "Kk" ORDER BY "Kk"']
+    ways = {"its own SET": lambda con, v: con.execute(f"SET preserve_identifier_case = {v}"),
+            "a sibling's SET GLOBAL": lambda con, v: con.cursor().execute(f"SET GLOBAL preserve_identifier_case = {v}"),
+            "con._raw": lambda con, v: con._raw.execute(f"SET preserve_identifier_case = {v}")}
+    for value in values:
+        mode = __import__("gpudb.connection", fromlist=["x"])._identifier_case(value.strip("'"))
+        for way, do in ways.items():
+            con = _device_con()
+            for sql in lower_names + upper_names:
+                for _ in range(2):
+                    _typed(con, sql)
+            do(con, value)
+            for sql in lower_names + upper_names:
+                for run_no in (1, 2):
+                    got = _typed(con, sql)
+                    lr = con.last_rewrite()
+                    want = _typed(con._raw, sql)
+                    check(got == want, f"identifier case {value} via {way}, run {run_no}: native's rows, names and "
+                                       f"types ({lr['reason'] or 'rewritten'}; {sql[7:45]})"
+                          + ("" if got == want else f" got {got[1]} want {want[1]}"))
+                may = mode == "preserve" or (mode == "lower" and sql in lower_names)
+                if not may:
+                    check(not lr["rewritten"], f"identifier case {value} via {way}: {sql[7:45]}... is not answered "
+                                               f"from the device ({lr['reason']})")
+                elif mode == "preserve":
+                    check(lr["rewritten"], f"identifier case {value} via {way}: {sql[7:45]}... stays on the device "
+                                           f"({lr['reason'] or 'rewritten'})")
+            con.close()
+    if not v1:
+        # under 'uppercase' from the start, over a table made under it (so its
+        # name resolves), the decline is the setting's own
+        con = _device_con()
+        con.execute("SET preserve_identifier_case = 'uppercase'")
+        con.execute("CREATE TABLE up AS SELECT (i % 7)::BIGINT AS k, (i % 97)::BIGINT AS v FROM range(200000) t(i)")
+        sql = "SELECT k, sum(v) FROM up GROUP BY k ORDER BY k"
+        for _ in range(2):
+            got = _typed(con, sql)
+        lr = con.last_rewrite()
+        check(got == _typed(con._raw, sql) and lr["reason"] == "settings",
+              f"identifier case 'uppercase': native's names {got[1]} and the decline is 'settings' ({lr['reason']})")
+        con.close()
+
+
+def expression_depth_checks():
+    """§5.11: max_expression_depth decides whether the user's statement binds at
+    all (1.5.6 refuses `SELECT k, sum(v) … GROUP BY k` under 8, measured), so it
+    is read for every decision and a value below DuckDB's default leaves the
+    statement to DuckDB — set where the wrapper sees it and where it does not."""
+    print("== max_expression_depth: whether the statement binds is DuckDB's to say")
+    probe = _device_con()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("expression depth: needs the exact path on a GPU backend")
+        return
+    qs = ["SELECT k, sum(v) AS s FROM st GROUP BY k ORDER BY k",
+          "SELECT k, sum(v) AS s FROM st WHERE r = 'ab3' GROUP BY k ORDER BY k",
+          "SELECT k, sum(v) AS s FROM st GROUP BY k ORDER BY sum(v) LIMIT 3"]
+    for way, do in (("its own SET", lambda con: con.execute("SET max_expression_depth = 8")),
+                    ("con._raw", lambda con: con._raw.execute("SET max_expression_depth = 8")),
+                    ("a plain cursor's SET GLOBAL",
+                     lambda con: con._raw.cursor().execute("SET GLOBAL max_expression_depth = 8"))):
+        for mode in ("eager", "background"):
+            con = _device_con(mode)
+            for q in qs:
+                _until_rewritten(con, q)
+            do(con)
+            for q in qs:
+                got = _typed(con, q)
+                lr = con.last_rewrite()
+                want = _typed(con._raw, q)
+                check(got == want and not lr["rewritten"],
+                      f"expression depth 8 via {way} [{mode}]: native's answer or error, from DuckDB "
+                      f"({lr['reason'] or 'rewritten'}; {q[7:45]})" + ("" if got == want else f" got {str(got)[:60]} want {str(want)[:60]}"))
+            con.close()
+
+
+def function_audit_checks():
+    """§5.11 / python/gpudb/_functions.py: a function may stand in a lane only
+    when it was audited as depending on its arguments alone. Every function the
+    running DuckDB lists that a lane could use must be classified, so a new
+    version's additions are noticed here rather than accepted."""
+    print("== functions in lanes: the audited allow-list")
+    from gpudb import _functions
+    raw = duckdb.connect()
+    rows = raw.execute("SELECT function_name, function_type, stability, internal FROM duckdb_functions()").fetchall()
+    un = _functions.unaudited(rows)
+    check(not un, f"function audit: every lane-usable function of DuckDB {duckdb.__version__} is classified "
+                  f"({len(un)} unaudited: {un[:12]})")
+    if duckdb.__version__ not in _functions.AUDITED:
+        skip(f"function audit: DuckDB {duckdb.__version__} is not one of the audited versions {_functions.AUDITED}")
+    con = gpudb.connect(floor_rows=0, thresholds=False, residency="eager")
+    names = sorted({r[0].lower() for r in rows})
+    refused = [n for n in names if _functions.impure_reason(n) and con._function_ok(n)]
+    check(not refused, f"function audit: every function the audit refused is refused in a lane ({refused[:8]})")
+    for n in ("age", "lower", "substr", "year", "list_sort", "abs", "+", "date_trunc", "nullif"):
+        if n in names:
+            check(con._function_ok(n), f"function audit: {n} may stand in a lane")
+    for n in ("current_setting", "getvariable", "current_localtimestamp", "version", "ago", "pg_typeof",
+              "current_database", "json_serialize_sql", "alias"):
+        if n in names:
+            check(not con._function_ok(n), f"function audit: {n} may not stand in a lane "
+                                           f"({_functions.impure_reason(n)})")
+    check(not _functions.is_pure("binom", "1.5.6"), "function audit: a name 1.5.6 does not have is not its built-in")
+    con.close()
+    probe = _device_con()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("function audit, end to end: needs the exact path on a GPU backend")
+        return
+    # one-argument age() is the interval to the CURRENT date: listed CONSISTENT,
+    # frozen if a lane held it
+    con = _device_con()
+    for sql, device_ok in (("SELECT k, count(*) AS c FROM ta WHERE age(ts) > INTERVAL 1 HOUR GROUP BY k ORDER BY k", False),
+                           ("SELECT k, count(*) AS c FROM ta WHERE age(ts, TIMESTAMP '2026-01-01') > INTERVAL 300 DAY "
+                            "GROUP BY k ORDER BY k", True)):
+        for _ in range(2):
+            got = _typed(con, sql)
+        lr = con.last_rewrite()
+        check(got == _typed(con._raw, sql) and lr["rewritten"] == device_ok,
+              f"function audit: {sql[34:76]}... {'on the device' if device_ok else 'stays on DuckDB'} "
+              f"({lr['reason'] or 'rewritten'}: {lr['detail'][:90]})")
+    con.close()
+
+
+def catalog_lane_checks():
+    """§5.11: a lane is computed on the upload cursor, which sees the database's
+    catalog but not the asking connection's TEMP objects. So a lane, key or
+    predicate may only use functions and types whose meaning is the same on
+    both — the built-ins, with no user entry of the same name — and what a
+    connection decided goes when the catalog can have changed: DDL through any
+    cursor (the family's catalog generation), create_function / remove_function
+    and register (the same), a write to the database file by another connection
+    (§5.9). Each case runs where the set is built on the upload cursor
+    (background) and on the asking connection (eager)."""
+    print("== the catalog: TEMP and user objects a lane must not depend on")
+    probe = _device_con()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("catalog and lanes: needs the exact path on a GPU backend")
+        return
+
+    def same_now(con, sql, label, runs=3):
+        ok = True
+        for _ in range(runs):
+            got = _typed(con, sql)
+            want = _typed(con._raw, sql)
+            ok = ok and got == want
+            if not ok:
+                break
+            time.sleep(0.05)
+        lr = con.last_rewrite()
+        check(ok, f"{label}: native's rows, names and types ({lr['reason'] or 'rewritten'})"
+                  + ("" if ok else f" got {str(got)[:80]} want {str(want)[:80]}"))
+        return lr
+
+    q_lower = "SELECT k, count(*) AS c FROM st WHERE lower(s) = 'k3' GROUP BY k ORDER BY k"
+    for mode in ("background", "eager"):
+        # a TEMP macro that shadows a built-in, on the asking connection
+        con = _device_con(mode)
+        check(_until_rewritten(con, q_lower), f"catalog [{mode}]: lower() in a lane is on the device first")
+        con.execute("CREATE TEMP MACRO lower(x) AS upper(x)")
+        lr = same_now(con, q_lower, f"catalog [{mode}]: after CREATE TEMP MACRO lower")
+        check(not lr["rewritten"], f"catalog [{mode}]: a lane naming a shadowed built-in declines ({lr['detail'][:80]})")
+        con.execute("DROP MACRO temp.lower")
+        check(_until_rewritten(con, q_lower), f"catalog [{mode}]: after DROP MACRO the built-in lane is back")
+        same_now(con, q_lower, f"catalog [{mode}]: after DROP MACRO")
+        # ... on a sibling: only the sibling's meaning changes
+        sib = con.cursor()
+        sib.execute("CREATE TEMP MACRO lower(x) AS upper(x)")
+        same_now(sib, q_lower, f"catalog [{mode}]: the sibling that made the TEMP macro")
+        check(_until_rewritten(con, q_lower), f"catalog [{mode}]: the other connection keeps the built-in lane")
+        same_now(con, q_lower, f"catalog [{mode}]: the other connection, after a sibling's TEMP macro")
+        # a macro in the database's main schema, made by a sibling: every connection binds it
+        con.cursor().execute("CREATE MACRO lower(x) AS upper(x)")
+        lr = same_now(con, q_lower, f"catalog [{mode}]: after a sibling's CREATE MACRO main.lower")
+        check(not lr["rewritten"], f"catalog [{mode}]: ... and it is not answered from the device")
+        con.cursor().execute("DROP MACRO main.lower")
+        same_now(con, q_lower, f"catalog [{mode}]: after the sibling dropped it")
+        # a TEMP table that shadows the base table a subquery lane reads
+        q_sub = "SELECT k, count(*) AS c FROM st WHERE k IN (SELECT k FROM dz WHERE w > 30) GROUP BY k ORDER BY k"
+        check(_until_rewritten(con, q_sub), f"catalog [{mode}]: the subquery lane is on the device first")
+        con.execute("CREATE TEMP TABLE dz AS SELECT k, w - 90 AS w FROM main.dz")
+        same_now(con, q_sub, f"catalog [{mode}]: after a TEMP table shadows the table the subquery lane reads")
+        con.execute("DROP TABLE temp.dz")
+        # ... and a sibling, then the connection itself, replacing that table: the
+        # table has a new oid, so a new row-count sentinel, while the lane's own
+        # set keeps its name — it must be rebuilt on the NEW sentinel (it kept the
+        # old one, and the statement fell back on every execution or never became
+        # resident again)
+        for who, run in (("a sibling's", lambda sql: con.cursor().execute(sql)), ("its own", con.execute)):
+            run("CREATE OR REPLACE TABLE dz AS SELECT k, w * 10 AS w FROM dz")
+            same_now(con, q_sub, f"catalog [{mode}]: after {who} CREATE OR REPLACE of the subquery's table")
+            check(_until_rewritten(con, q_sub), f"catalog [{mode}]: ... the subquery lane is on the device again "
+                                                f"({con.last_rewrite()['reason'] or 'rewritten'})")
+            lr = same_now(con, q_sub, f"catalog [{mode}]: ... once resident again")
+            check(lr["rewritten"] and not con.last_rewrite()["fallback"],
+                  f"catalog [{mode}]: ... and answered there, not by a fallback ({lr['detail'][:70]})")
+        con.close()
+
+    con = _device_con("eager")
+    # a cast to a type the catalog defines: the upload cursor resolves the name itself
+    con.execute("CREATE TYPE mood AS ENUM ('k1', 'k2', 'K1')")
+    q = "SELECT k, count(*) AS c FROM st WHERE TRY_CAST(s AS mood) IS NOT NULL GROUP BY k ORDER BY k"
+    lr = same_now(con, q, "catalog: a cast to a user ENUM in a lane")
+    check(not lr["rewritten"], f"catalog: ... declines ({lr['reason']}: {lr['detail'][:80]})")
+    # a SQL variable: a session's own value
+    con.execute("SET VARIABLE lim = 30")
+    q = "SELECT k, count(*) AS c FROM st WHERE v > getvariable('lim') GROUP BY k ORDER BY k"
+    same_now(con, q, "catalog: getvariable() in a lane")
+    con.execute("SET VARIABLE lim = 90")
+    lr = same_now(con, q, "catalog: getvariable() after the variable moved")
+    check(not lr["rewritten"], f"catalog: getvariable() is not a lane ({lr['reason']})")
+    # a Python function: listed CONSISTENT and internal like a built-in
+    try:
+        con.create_function("gpudb_test_inc", lambda x: x + 1, ["BIGINT"], "BIGINT")
+        made = True
+    except Exception as e:
+        made = False
+        skip(f"catalog: create_function is unavailable here ({str(e)[:70]})")
+    if made:
+        q = "SELECT k, count(*) AS c FROM st WHERE gpudb_test_inc(v) > 50 GROUP BY k ORDER BY k"
+        lr = same_now(con, q, "catalog: a function registered with create_function in a lane")
+        check(not lr["rewritten"] and not con._function_ok("gpudb_test_inc"),
+              f"catalog: ... is never a lane ({lr['reason']})")
+        c2 = con.cursor()
+        check(not c2._function_ok("gpudb_test_inc"), "catalog: ... on a sibling cursor either")
+    con.close()
+
+
+def set_drop_checks():
+    """§5.11: a SET through any wrapper cursor drops only what it can change.
+    Threads, memory, progress bars, profiling drop nothing (a measured verdict
+    is re-timed); a setting decisions carry drops only the decisions whose
+    values moved — no resident set; TimeZone drops what the connection decided
+    but no set. Background residency, the SETs from a sibling cursor: the root's
+    statements stay on the device with no upload in between."""
+    print("== a SET drops only what it can change")
+    probe = _device_con()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("SET drops: needs the exact path on a GPU backend")
+        return
+    con = _device_con("background")
+    b = con.cursor()
+    qs = ["SELECT k, sum(v) AS s FROM st GROUP BY k", "SELECT k % 7 AS m, sum(v) AS s FROM st GROUP BY m",
+          "SELECT st.k, sum(dz.w) AS s FROM st JOIN dz ON st.k = dz.k GROUP BY st.k"]
+    check(all(_until_rewritten(con, q) for q in qs), "SET drops: three sets resident first")
+    tags = []
+    for q in qs:
+        _typed(con, q)
+        tags.append(con.last_rewrite()["tag"])
+
+    def uploads():
+        return [(con._manager.get(t).epoch, con._manager.get(t).attempts) if con._manager.get(t) else None
+                for t in tags]
+    before = uploads()
+    gen = con._timing_gen
+    for stmt in ("SET threads = 4", "SET memory_limit = '8GB'", "SET enable_progress_bar = false",
+                 "PRAGMA disable_progress_bar", "RESET threads", "SET SESSION integer_division = true",
+                 "SET default_order = 'DESC'", "SET GLOBAL default_null_order = 'NULLS_FIRST'",
+                 "SET TimeZone = 'UTC'", "SET GLOBAL TimeZone = 'Asia/Tokyo'", "SET search_path = 'main'",
+                 "SET GLOBAL default_order = 'ASC'"):
+        b.execute(stmt)
+        for q in qs:
+            got = _typed(con, q)
+            lr = con.last_rewrite()
+            check(lr["rewritten"] and sorted(got[0]) == sorted(_typed(con._raw, q)[0]) and got[1] == _typed(con._raw, q)[1],
+                  f"SET drops: after a sibling's {stmt!r}, {q[7:30]}... is still answered from the device "
+                  f"({lr['reason'] or 'rewritten'})")
+        check(uploads() == before, f"SET drops: ... and nothing was uploaded again ({before} -> {uploads()})")
+    check(con._timing_gen > gen, "SET drops: a SET of threads / memory has every measured verdict re-timed")
+    # a SET the wrapper does not classify drops everything, as any other statement does
+    b.execute("SET VARIABLE x = 1")
+    _typed(con, qs[0])
+    check(con.last_rewrite()["reason"] == "not_resident",
+          f"SET drops: SET VARIABLE drops the resident sets, as documented ({con.last_rewrite()['reason']})")
+    con.close()
+
+
+def cross_cursor_checks():
+    """§5.11 with cursors really on the exact path, background residency: two
+    sibling cursors with different SET SESSION lane values run the same
+    statements; each gets its own native answer, from the device, its lanes
+    built by the upload cursor under its own values (apply_env reached from a
+    sibling, not only from the root); alternating them changes neither."""
+    print("== two cursors, two lane settings, one upload cursor")
+    probe = _device_con()
+    device = has_device(probe) and getattr(probe, "_exact", False)
+    probe.close()
+    if not device:
+        skip("cross cursor: needs the exact path on a GPU backend")
+        return
+    cases = [("integer_division", "true", ["SELECT k, count(*) AS c FROM st WHERE v / 2 = 3 GROUP BY k ORDER BY k",
+                                           "SELECT st.k, sum(dz.w) AS s FROM st JOIN dz ON st.k = dz.k "
+                                           "WHERE st.v / 2 = 3 GROUP BY st.k ORDER BY st.k"]),
+             ("default_order", "'DESC'", ["SELECT k, count(*) AS c FROM st WHERE list_sort([v, k])[1] < 20 "
+                                          "GROUP BY k ORDER BY k ASC"])]
+    for name, value, qs in cases:
+        con = _device_con("background")
+        a, b = con.cursor(), con.cursor()
+        a.execute(f"SET SESSION {name} = {value}")
+        for q in qs:
+            label = f"cross cursor {name}: {q[7:45]}"
+            ok_a, ok_b = _until_rewritten(a, q), _until_rewritten(b, q)
+            want_a, want_b = _typed(a._raw, q), _typed(b._raw, q)
+            check(ok_a and ok_b, f"{label}: both cursors reach the device ({a.last_rewrite()['reason'] or 'rewritten'}, "
+                                 f"{b.last_rewrite()['reason'] or 'rewritten'})")
+            check(want_a != want_b, f"{label}: the two values give different answers (the case discriminates)")
+            ok = True
+            for i in range(6):
+                x, want = ((a, want_a), (b, want_b))[i % 2]
+                ok = ok and _typed(x, q) == want
+            check(ok, f"{label}: alternating the cursors, each gets its own native rows, names and types")
+        envs = {str((st.env or {}).get(name)) for st in con._manager._sets.values() if st.env}
+        check(len(envs) >= 2, f"cross cursor {name}: the upload cursor built lanes under both values ({sorted(envs)})")
+        con.close()
 
 
 def report():

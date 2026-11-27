@@ -56,6 +56,7 @@ for (`children`, `value`, `cast_type`), so they decline the statement, which
 then runs on DuckDB unchanged.
 """
 from __future__ import annotations
+from . import _interrupt
 
 import json
 import re
@@ -377,6 +378,7 @@ def _engine_major() -> int:
         import duckdb
         return int(str(duckdb.__version__).split(".")[0])
     except Exception:
+        _interrupt.raise_if_interrupt()
         return 0
 
 

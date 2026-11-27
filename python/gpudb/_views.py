@@ -22,6 +22,7 @@ import json
 import re
 from typing import Callable, Dict, List, Optional, Tuple
 
+from . import _interrupt
 from ._resolve import _one
 from ._rewrite import IDENT_FOLD
 
@@ -50,6 +51,7 @@ class ViewCatalog:
             self.tables = {r[0].translate(IDENT_FOLD) for r in self.con.execute(
                 "SELECT table_name FROM duckdb_tables() WHERE NOT internal").fetchall()}
         except Exception:
+            _interrupt.raise_if_interrupt()
             return
         for name, sql in rows:
             m = _CREATE_RE.match(sql or "")
@@ -91,6 +93,7 @@ def inline(tree_json: str, catalog: ViewCatalog, serialize: Callable[[str], str]
                     node = {"type": "SUBQUERY", "alias": name, "sample": None, "query_location": 18446744073709551615,
                             "subquery": {"node": inner}, "column_name_alias": list(cols)}
             except Exception:
+                _interrupt.raise_if_interrupt()
                 node = None
         cache[name] = node
         return node

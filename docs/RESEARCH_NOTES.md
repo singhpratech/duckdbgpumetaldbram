@@ -6755,6 +6755,184 @@ average 8), against 0.45–0.47 ms for a shape's first sighting; a literal seen
 before costs 0.02 ms. The reviewer's re-run cost probe: 2.55 ms against 2.38 ms
 for the same shape with an integer literal (median of 199).
 
+## 2026-11-26 — Settings in force: database-wide SETs, SET GLOBAL, and the upload cursor
+
+pip 0.7.3, shipped defaults, DuckDB 2.0.1: a cursor ran
+`SET default_collation = 'nocase'` and its sibling, which had decided a
+VARCHAR GROUP BY under binary collation, kept answering it from the device —
+6000 groups where DuckDB returns 3000 (20M rows, 6000 keys folding to 3000).
+The wrapper re-read the settings only on the cursor that ran the SET, and a
+new cursor copied its parent's cached values.
+
+- **Which settings are shared** was measured, not read from
+  `duckdb_settings().scope` (GLOBAL for both kinds): for every setting that
+  accepts a second value (122–123 of 162–170 per version), a plain SET, SET
+  GLOBAL, SET SESSION and RESET on one connection, read back on another, on
+  1.5.6, 2.0.0 and 2.0.1. Database-wide on a plain SET: the collation, both
+  default orders, `old_implicit_casting` (listed by 1.5; 2.0.x accepts it
+  unlisted and shares it too), `preserve_insertion_order`,
+  the optimizer switches, the arrow output settings and the engine resources.
+  Connection-local: `integer_division`, `ieee_floating_point_ops`,
+  `error_on_division_by_zero`, `regex_match_operator_semantics`, `TimeZone`,
+  `Calendar`, `preserve_identifier_case`, `search_path` and the rest — and
+  SET GLOBAL moves every one of them for every connection without a session
+  value (all three versions alike; a second `duckdb.connect()` of the same
+  file in the process is the same database).
+- **What can move an answer.** Wrong answers reproduced on unmodified main by
+  the new tests: the collation, `default_order` and `default_null_order`
+  through a sibling, SET GLOBAL, RESET, a plain duckdb cursor and `con._raw`
+  (order and NULL order on 1.5.6; 2.0's renderer leaves the direction to
+  DuckDB, so the order cases passed there); `integer_division` and
+  `regex_match_operator_semantics` through a plain cursor's SET GLOBAL, RESET
+  GLOBAL and `con._raw` (both act in the parser, so the cached lane text
+  carries the old meaning); `ieee_floating_point_ops` and
+  `error_on_division_by_zero` (an answer where DuckDB raises, and back);
+  `old_implicit_casting` (`length(k)` over a BIGINT answered where DuckDB no
+  longer binds it, on 1.5.6 and on 2.0.x); `search_path` through `con._raw` (a table answered after
+  its name stopped resolving). Two defects that need no second connection at
+  all: on 1.5.6, `SET ieee_floating_point_ops = false` on the wrapper's own
+  connection with background residency returned `[]` for
+  `WHERE (x / 0) IS NULL` where DuckDB returns every group — the upload
+  cursor is a connection of its own and evaluated the lane under the
+  database's value; and `preserve_identifier_case = false` folded the
+  rewritten statement's unquoted output aliases (`"Kk"` came back `kk`).
+  TimeZone / Calendar cannot reach the device: a TIMESTAMPTZ key, predicate
+  and expression all decline (measured), so they are not read.
+  `dialect_compatibility_mode = 'spark'` changed nothing probed and is read
+  anyway.
+- **What was built** (§5.11). Before a statement whose decision says rewrite,
+  one `SELECT current_setting(…), …, current_database()` on the user's
+  connection; a row that differs from the caches' drops everything the
+  connection decided and decides the statement again, and moves a family
+  generation so siblings re-read before their next statement (the unmerged
+  Parquet branch's generation counter, without its file parts). The lane
+  settings the sets are built under are pinned on the upload cursor with
+  `SET SESSION`; a lane-sensitive decision (a computed lane, a join, a
+  sentinel) runs only where the connection's lane settings are those — the
+  database moving rebuilds the sets, a session override declines (new reason
+  `settings`). New cursors read their own settings. `preserve_identifier_case`
+  off declines. The read is charged to the rewritten time the measured rule
+  sees, and to the `sql()` path's guard cost.
+- **Lost / not taken.** An in-statement guard (`CASE WHEN current_setting(…)
+  = … THEN true ELSE error(…) END` beside `gpu_assert_rows`) would cost no
+  round trip and close the window to execution, but the extension's scalar
+  renderer builds the statement text, so it needs an extension change and a
+  release of the binary; not done. A PREPAREd read saves 0.04 ms of 0.23 on
+  2.0.1 (0.003 of 0.111 on 1.5.6) and is a second plan to keep valid; not
+  taken. `duckdb_settings()` filtered by name costs 2.0 ms — ten times the
+  `current_setting` row.
+- **Cost, provisional** (M4 Max, other jobs running, load average 10–15
+  during the runs): the read itself, median of 400 × 5 processes, 0.113 ms on
+  1.5.6 (8 settings) and 0.239 ms on 2.0.1 (12). Per statement, median of 5
+  process medians of 400 executions, main → fix: a rewritten GROUP BY over 4M
+  rows 1.038 → 1.199 ms on 1.5.6, a rewritten one with a computed lane
+  0.914 → 1.091 ms; on 2.0.1 the rewritten statements ran in both of the
+  kernel's two modes (1.0 / 2.7 ms), and within a mode fix is 0.27–0.30 ms
+  slower (1.007 → 1.281 fast, 2.79 → 3.09 slow). Declined statements
+  unchanged within noise: a cached decline (DOUBLE sum) 0.915 → 0.918 ms
+  (1.5.6), 1.298 → 1.322 ms (2.0.1); below the floor 0.179 → 0.178 ms,
+  0.218 → 0.214 ms. Native for the same 4M-row statement is 1.05 ms (1.5.6)
+  and 1.58 ms (2.0.1): a template that won by less than the read now loses,
+  and the measured rule, which sees the read, declines it.
+- Suites with the fix: test_wrapper 1787 ok on 2.0.1 and 2.0.0 (main 1408),
+  1759 on 1.5.6 (main 1438); test_shell 76, test_residency_policy 131,
+  test_ast_compat 9 on each. The new settings checks on unmodified main fail
+  92 (2.0.1, 2.0.0) and 121 (1.5.6). Not run on the NVIDIA machine; the
+  wrapper is shared, so the CUDA path gets the same fix with no CUDA change.
+
+## 2026-11-26 — Settings, second pass: lanes named after their settings, no prepared user text
+
+A review of the entry above found it incomplete, with one regression, and each
+point was reproduced before it was changed:
+
+- **Lane values have more inputs than the list had.** `list_sort` in a lane or
+  key follows `default_order` / `default_null_order` (`WHERE
+  list_sort([v, k])[1] < 20`: `[(0, 5000), …]` from the device where DuckDB
+  gives `[(0, 1032), …]`, after a `SET SESSION default_order` on the root or a
+  plain cursor's database-wide SET), and a scalar subquery lane is a value or an
+  error by `scalar_subquery_error_on_multiple_rows` (rows from the device where
+  DuckDB raises "More than one row returned by a subquery"). Any setting that
+  was read but not in the lane list re-decided the statement and kept the sets
+  its lanes were built under. Adding names closes this instance, not the gap.
+  What was built instead: the lane settings are part of the lane's IDENTITY —
+  every lane DuckDB computes and every join-result tag carry a digest of them,
+  and the set carries the values, to which the upload cursor is brought before
+  each statement of its upload (read once, SET SESSION only what differs). Two
+  connections under different values get two lanes; a database-wide move builds
+  new lanes for the statements that need them and leaves every plain-column set
+  resident; the per-family lane environment, its side-cursor read, the
+  `settings` decline for a session override and the drop-everything rebuild are
+  gone. A device join's base-set name is read by the extension, so it keeps its
+  form (tried with the digest in it: `gpu_prepare_resident` found no column) —
+  its computed lanes carry the digest in their own names, and the final join
+  set's digest includes it. The list now also has `lambda_syntax` and
+  `max_expression_depth`; TimeZone / Calendar / disable_timestamptz_casts stay
+  out because no time-zone-aware value may stand in a lane.
+- **A prepared plan froze the outer part's binding.** A nested rewrite whose
+  outer part casts a TIMESTAMPTZ to VARCHAR kept the old zone's text after
+  `con._raw.execute("SET TimeZone = …")` or a plain cursor's SET GLOBAL (1.5.6).
+  Keying plans on every session setting would mean reading all of them per
+  statement (`duckdb_settings()` filtered: 2.0 ms); not preparing user text is
+  structural instead: only a statement built entirely from the wrapper's own
+  closed vocabulary is prepared (its binding depends on the orders, the
+  collation, the division settings and the output names, which the decision
+  carries), and DuckDB binds expressions over aggregates and the outer part of a
+  nested rewrite afresh every time. EXECUTE against text for the same rewritten
+  statement measured 1.97 / 2.35 / 2.19 against 1.74 / 2.40 / 2.55 ms (2.0.1)
+  and 2.24 / 2.37 / 1.98 against 2.26 / 2.41 / 2.06 ms (1.5.6), load 30–60: no
+  saving to lose.
+- **Regression: `lock_configuration = true` stopped every background upload.**
+  The upload cursor replayed its pinned `SET SESSION` list before its first
+  upload whatever the values; the locked configuration refused it and every set,
+  plain ones included, failed until it was dead for the session. Now a
+  plain-column set sets nothing, and a lane set SETs only values that differ.
+- **Costs the first pass added and should not have.** The read ran before the
+  residency check, so a `not_resident`, `manual`, foreign-write or `memory`
+  decline paid it (a refused template on every execution); a session override
+  opened a side cursor and read again; `con.cursor()` read in its constructor
+  (0.010 → 0.257 ms on 1.5.6, 0.010 → 0.503 ms on 2.0.1); after any SET in the
+  family every sibling's next statement, `SELECT 1` included, re-read and
+  dropped every decision (0.12 → 1.87 ms, 0.135 → 1.33 ms), measured verdicts
+  with them. Now: the read comes after the set is known ready and the foreign
+  write check (in eager mode, before the upload, which runs on the user's
+  connection); it reads only what the decision depends on — `search_path` and
+  the database always, the orders with an ORDER BY / LIMIT, the collation with a
+  VARCHAR key / predicate / output, the division settings with a `/` or an avg,
+  the identifier case with an upper-case output name, the lane list with a lane
+  DuckDB computes; a cursor reads nothing until a statement reaches a decision;
+  only a SET another connection can see moves the family's generation, a sibling
+  re-reads only at its next decision and drops only decisions whose own settings
+  moved. `preserve_identifier_case` off now declines only upper-case output
+  names (`sum(v)`, `AS s`, `AS Total` stay on the device).
+- The read is `system.main.current_setting(…)`: an unqualified one is taken by a
+  user macro of the same name (`CREATE MACRO current_setting(x) AS 'zzz'`), after
+  which every statement looked moved.
+- **Cost, provisional** (M4 Max, other jobs running, load average 20–44): the
+  read per statement that runs on the device, median of 500, 2.0.1 / 2.0.0 /
+  1.5.6 — a plain GROUP BY with ORDER BY (4 values) 0.160 / 0.210 / 0.108 ms,
+  without one (2 values) 0.121 / 0.134 / 0.094 ms, a VARCHAR key (5 values)
+  0.178 / 0.211 / 0.115 ms, a computed lane (16 / 16 / 12 values) 0.347 / 0.428 /
+  0.171 ms. Medians of 5 process medians of 300, main / first pass / now:
+  `con.cursor()` 0.011 / 0.257 / 0.011 ms (1.5.6), 0.010 / 0.503 / 0.010 ms
+  (2.0.1); a sibling's `SELECT 1` after a SET 0.120 / 1.869 / 0.125 ms,
+  0.135 / 1.333 / 0.122 ms; a not-resident decline 1.712 / 1.918 / 1.721 ms,
+  2.150 / 2.331 / 1.965 ms; a cached decline and a statement below the floor
+  unchanged within noise. The wall time of a rewritten 4M-row statement was in
+  both of the kernel's modes in all three trees at this load (1.1–3.6 ms), so it
+  does not resolve the 0.1–0.4 ms read; the read itself is the number.
+- Tests: `settings_lane_checks` (list_sort under both orders, three ways, both
+  residency modes; the raising subquery; the TimeZone outer part; uploads under
+  lock_configuration) fails 23 checks on the first pass on 2.0.1 and 31 on
+  1.5.6; `settings_cost_checks` pins the costs above that must be zero and the
+  declines that must not happen, and fails 11 of its 14 checks on the first pass
+  (2.0.1 and 1.5.6).
+- Found in passing, not changed: a `con.cursor()` copies the backend but not
+  the capability flags (`_exact`, `_join`, `_store`, `_global`), so a cursor
+  declines every shape that needs the exact path ("WHERE / min / max / avg need
+  the exact path") — on main as well. It costs speed only. `SET default_order =
+  'ASC'` (rather than `'ASCENDING'`) makes every ORDER BY decline as `shape`,
+  also on main.
+
 ## 2026-11-27 — Packed keys after review: bounds over the uploaded rows, one retry per change, released sets
 
 An independent review of the entry above found no wrong rows and no error on a
@@ -6836,6 +7014,208 @@ before. Route against the base, TPC-H SF1 plus 20 temporal-key statements
 through `execute()` and `sql()`: 0 differences with thresholds off and on;
 `tpch_coverage.py` 16 of 22 on both trees, the same path per query, 0 rows
 differing. Not run on the NVIDIA machine.
+
+## 2026-11-27 — Settings, third pass: identifier case, the catalog, what a SET drops, cursors on the exact path
+
+A second independent review of the two entries above confirmed the core
+mechanism (settings moved behind the wrapper three ways, eager and background,
+16 forms: no wrong answers) and found eight things; each was reproduced on this
+branch before it was changed, and each probe now ends in native's answer (rows,
+column names and types), native's error, or the expected decline.
+
+- **`preserve_identifier_case = 'uppercase'` renamed outputs** (2.0.x). The
+  setting was recorded only for a decision with an upper-case output name and
+  only false / `'lowercase'` declined, but 2.0 also takes `'uppercase'` (and
+  keeps the spelling a value was SET with: `'LOWERCASE'`, `'Uppercase'`). After
+  `con.cursor().execute("SET GLOBAL preserve_identifier_case='uppercase'")` the
+  device gave `['K', 'sum(v)']` where DuckDB gives `['k', 'sum(V)']`. Measured
+  for every accepted value on 1.5.6 (true / false, a BOOLEAN) and 2.0.0 / 2.0.1
+  (true, false, `'lowercase'`, `'uppercase'`, `'preserve_case'`, in any case):
+  a column reference keeps the catalog's spelling under every value, quoted
+  names are never folded, lower-case folding folds unquoted aliases and
+  function arguments down (`AS Total` → `total`, `SUM(V)` → `sum(v)`),
+  upper-case folding folds them up (`sum(v)` → `sum(V)`, `min(v) m` → `M`,
+  `count(k)` → `count(K)`, `k % 7` → `(K % 7)`). The rewritten statement cannot
+  follow the upper-case folding, so the setting is now read for every decision:
+  preserve → device; lower → device unless a name has upper case; upper or a
+  value not measured → `settings` (or `not_found`, where the folding renames the
+  table). `identifier_case_checks` runs every value three ways (the cursor's own
+  SET, a sibling's SET GLOBAL, `con._raw`) over lower-case, unaliased and
+  quoted-mixed-case statements and a join, comparing names and types.
+- **A per-connection catalog object was a hidden input to a lane** (also on
+  main). `_function_ok` read `duckdb_functions()` once per connection and
+  nothing cleared it; the TEMP catalog belongs to the connection, so the upload
+  cursor bound the built-in: a TEMP `lower` macro made after `… WHERE lower(s) =
+  'a3'` was resident (background) left the device answering 40 groups where
+  DuckDB returns none. Measured what else reaches a lane: a macro in `main`
+  shadows a built-in for every connection, a macro in another schema only
+  through the search path, a Python function cannot take a built-in's name
+  ("already exists") but is listed in the SYSTEM catalog as `internal`,
+  `CONSISTENT` and visible to every cursor, a built-in type name cannot be
+  redefined while a `CREATE TYPE` name can (1.5 serialises it UNBOUND, 2.0 as
+  written), a TEMP table is invisible to other connections, a variable is the
+  session's. Closed as a class: a name with any user-made entry (any schema,
+  TEMP, a `create_function` name the wrapper saw) is refused in a lane, and so is
+  a built-in macro whose body names one; a cast to a catalog-defined type
+  declines; and every statement that can change what a name means moves a
+  family catalog generation (DDL, ATTACH / DETACH, LOAD, PRAGMA, an unclassified
+  SET, COMMIT / ROLLBACK but not BEGIN, `register`, `create_function` /
+  `remove_function`, `load_extension`), before and after it runs, so every
+  member forgets its decisions and function catalog before its next decision. A
+  foreign write to a database file moves it too (§5.9). Not detected: DDL through
+  an unseen connection on an in-memory database or through `con._raw` (the §0
+  requirement). Re-reading the catalog is one `duckdb_functions()` scan, 6.1 ms
+  (1.5.6) / 7.1–9.3 ms (2.0.1), paid once per member that next judges a lane.
+- **Found while testing the catalog, on main too:** after a connection's OWN
+  `CREATE OR REPLACE TABLE` of a table a subquery lane reads, the statement never
+  returned to the device: the table's new oid means a new row-count sentinel, the
+  lane's set keeps its name (the lane is the subquery's text over the same
+  table), and `note_candidate` kept the set's dependencies from its first
+  sighting. Eager: every execution ran the rewritten statement, hit the stale
+  guard and fell back to DuckDB (a rewritten run AND a native run each time);
+  background: never resident in 12 s. A re-sighting of a set that is not ready
+  now replaces its dependencies; on the device again within ~2 s.
+- **One-argument `age()` in a lane** (CONSISTENT, reads the current date). The
+  function rule is now an audited ALLOW-list (`python/gpudb/_functions.py`):
+  every scalar function and built-in macro with a CONSISTENT overload on 1.5.6,
+  2.0.0 and 2.0.1 — 626 names besides 284 ICU collation functions — was read and
+  classified: 514 depend on their arguments only; 112 do not or are not row-local
+  values (46 catalog / PostgreSQL-compatibility, 32 internal plumbing, 16 session
+  or connection, 10 aggregate and table macros, 5 that describe the expression,
+  3 that read the clock); one-argument `age` is refused by its argument count on
+  the bound plan, so `age(ts, TIMESTAMP '…')` stays on the device. A name in
+  neither list is refused, and `function_audit_checks` fails when the running
+  DuckDB lists one. The deny direction was rejected: it accepts whatever a new
+  DuckDB adds. Coverage cost, measured: no function that the suites, the SQL
+  tests and the 22 TPC-H queries name in a lane is refused (the scan of every
+  identifier followed by `(` there found only `json_serialize_sql`, `version`
+  and friends, which the wrapper calls itself); TPC-H at SF1 on 2.0.1 takes the same route query by query as on main (16 of 22 on the device with the thresholds, 19 of 22 without, rows identical).
+- **A SET dropped everything** (also on main): every SET / RESET / PRAGMA /
+  LOAD / USE through any cursor went through `_invalidate_all` — every resident
+  set of the family, and after a sibling's `SET threads = 4` both statements were
+  still native 10 s later. The documents said otherwise. Now (`_set_kind`):
+  threads, memory, temp space, progress bars, profiling, logging, checkpointing
+  drop nothing (measured verdicts are re-timed); a setting decisions carry, or a
+  USE, drops no set and only the decisions whose values moved; TimeZone /
+  Calendar drop decisions but no set; anything else drops everything as before.
+  A computed lane's name carries only the lane settings its value can follow,
+  read off its bound plan (orders where it sorts, collation where a value is a
+  string, the division settings where it divides or computes in floating point,
+  and so on — §5.11), so a database-wide `SET default_order` keeps `k % 7`
+  resident, and a statement reads 7–14 values before it runs where it read 17.
+  `set_drop_checks` runs twelve SETs from a sibling in background mode: a plain
+  set, a computed lane and a key join answer from the device on the very next
+  statement, nothing uploaded again.
+- **Every device key join was lane-sensitive**, reading 16 settings per
+  execution and rebuilding its final set per lane-settings value. Plain base sets
+  are casts and the chain is materialised in the extension, so a join is now
+  sensitive only with a computed lane in a base set, an uploaded join result or
+  a sentinel; a plain key join reads 3 values and its sets carry no env. Cost
+  below.
+- **The lost PREPARE** on expressions over aggregates and nested statements is
+  kept lost and the sentence corrected with the figure: getting it back needs the
+  plan keyed on every setting user text can bind under, read before every
+  execution, which costs more than the PREPARE saves. **A new cursor's first
+  statement** read all 18 values (each new decision read every setting before
+  deciding); a new decision is now taken on the values in hand — a new cursor's
+  are its parent's — and only the few it depends on are read fresh, the decision
+  taken again under a full read if one differs.
+- **A cursor declined every WHERE, min / max / avg, computed lane and join** (on
+  main too): `cursor()` copied the backend but not `_exact`, `_join`, `_store`,
+  `_global`, `_narrow`, `_avg_float_bits`. It now copies every probed
+  capability, which put siblings on the exact path for the first time. The
+  coordinator's performance gate then showed the other half on pip 0.7.5: a
+  GROUP BY through a fresh `con.cursor()` per statement ran on the device at
+  8.4–11.2 ms against 4.7–6.0 native, `SELECT 1` through one 1.1 ms against 0.19.
+  Measured what it was: a REUSED cursor was as fast as the root (4.26 against
+  4.26 ms, 20M rows), so not the older path; a fresh cursor decided every
+  template again (3.2 ms of parse, resolution and probes), read the table catalog
+  for the floor filter (0.7 ms), and, never having measured anything, ran on the
+  device what the root had measured slower than DuckDB (root declined, fresh
+  cursor 5.1 ms on the device against 1.2 native, 2M rows). Now the family keeps
+  its decisions on the root and a cursor adopts one — measured verdict included —
+  where the settings it depends on read the same there (a decline unread), with
+  the folded text and the floor filter; a cursor with TEMP objects of its own
+  neither adopts nor publishes. Gate: 4.55 ms against 4.84 native and 8.26 for
+  0.7.5; `SELECT 1` 0.18 against 0.16 native and 0.95. The
+  cross-cursor matrix, background, two sibling cursors under different SET
+  SESSION values of `integer_division`, `default_order`, `default_null_order`,
+  `scalar_subquery_error_on_multiple_rows`, `old_implicit_casting`,
+  `max_expression_depth`, `error_on_division_by_zero` and
+  `regex_match_operator_semantics` (2.0) / `ieee_floating_point_ops` (1.5), the
+  same statements alternately, then a third sibling's SET GLOBAL: 105 / 105 / 96 checks on 2.0.1 / 2.0.0 / 1.5.6, 0 failing; each cursor its own native rows, names and types; both cursors on the device for every statement whose two answers are both rows; the upload cursor held sets under both values of each setting.
+  What it exposed: a decline taken under one value (`length(k)` not binding
+  without `old_implicit_casting`) stayed declined after a sibling's SET GLOBAL
+  made it bind — the decision recorded no lane settings because it had no lane.
+  Speed only; declines that were not measured are now dropped with the decisions
+  whose values moved.
+- **Found by the reviews' probes on 1.5.6 after these changes**: under
+  `SET max_expression_depth = 8` (behind the wrapper, eager) DuckDB refuses
+  `SELECT k, sum(v) … GROUP BY k` while the rewritten statement answered it —
+  the setting decides whether the USER's statement binds, so it is now read for
+  every decision and a value below the default 1000 leaves the statement to
+  DuckDB. On 2.0.1 the same setting made the wrapper's own `duckdb_tables()` read
+  fail during name resolution, and the Binder Error reached the user for a
+  statement DuckDB answers; any DuckDB error while routing is now a decline.
+  `expression_depth_checks`: three ways, both modes, 18 / 18 on 1.5.6 and 2.0.1.
+- Smaller: `note_candidate`'s new env branch had turned the fqn back-fill into
+  its `else`; env was first-writer-wins on every set the decision noted, so
+  `apply_env` set values for plain base sets and sentinels and, under
+  `lock_configuration` with a differing value, refused them; a comment said
+  "before every statement of the set's upload" where it is once per session;
+  `lambda_syntax` exists, unlisted, on 2.0 too. All fixed.
+- **The performance gate** (`scripts/perf_gate.py --quick --allow-noisy`, DuckDB
+  2.0.1, baseline pip 0.7.5; provisional). Before this pass's last changes it
+  flagged 10–15 rewritten statements slower than 0.7.5 by 0.4–0.7 ms; after the
+  lane relevance, the join sensitivity and the family decisions, 5 remain in a
+  run at load 3.2 (TPC-H SF1 Q4, Q5, Q8, Q12 through `execute()`, Q22 through
+  `sql()`: 0.35–0.5 ms, 1.11–1.17×) and 21 in a noisier one at load 4.2 (88 of 89
+  statements measured beside other work; 0.2–0.5 ms, 1.05–1.21×), and they are
+  the per-statement settings read: the variant below had none in either run. Tried to make it
+  cheaper: a PREPAREd read and the comparisons written into the statement's own
+  guard (`gpu_assert_rows(…, CASE WHEN <values> THEN count_star() ELSE
+  error(…) END)`, which works, prepared too) cost the same on 2.0.1 — DuckDB
+  evaluates `current_setting()` at ~0.01 ms a value either way (free on 1.5.6,
+  which re-binds a prepared statement when a setting moves). A variant that trusts
+  what the wrapper SAW (re-read only after a SET through a wrapper cursor or a
+  generation move, user text prepared again with plans dropped on every such SET)
+  had nothing slower than 0.7.5 in the same run; it is not taken, because it gives
+  up the raw-cursor and `con._raw` forms the reviews found, and taking it extends
+  the §0 requirement from writes to settings — the owner's call. Also in the
+  run, not from this branch: TPC-H Q15 and the 2M-row `view` / `literal.where`
+  statements change route between processes of the same wrapper (the measured
+  rule's side-cursor re-measure admits them; 0.7.5 does the same in other runs),
+  and where they land on the device they are slower than native; so does the
+  2M-row VARCHAR-key GROUP BY in two of four runs. In one process the template
+  is declined after three runs on both trees, against a native time taken while
+  the set was not resident (1.9 ms) that is half the native time measured after
+  (4.3 ms) — the measured rule's inputs, not this branch, and left for its own
+  piece of work. The re-measure that re-admits a template now adds the settings
+  read the user's run pays (`Decision.read_ms`).
+- **Cost, provisional** (M4 Max, other jobs running, load average 25–41): the
+  read per statement, medians of 3000 interleaved reads, 2.0.1 / 1.5.6 — a plain
+  key join now 3 values, 0.21–0.27 / 0.13–0.16 ms, where it read 16 (12),
+  0.53–0.68 / 0.22–0.29 ms; it is now the read every plain statement pays, which
+  main does not (main reads nothing; that is the mechanism's cost, kept). A
+  computed lane reads 17 (13) values, 0.66–1.24 / 0.30–0.49 ms per execution at
+  that load. A new cursor's first statement reads 3 values, 0.13 / 0.10 ms, where
+  a full read was 0.31 / 0.15 ms. The lost PREPARE, paired medians of 400 runs of
+  the rewritten text against an EXECUTE of it, 4M rows: 0.12–0.15 ms (2.0.1),
+  0.01–0.35 ms, typically 0.17 (1.5.6) — more than the 0.04–0.12 the review
+  measured, and §5.11 now says so. Wall-time medians of 5 processes × 300
+  executions, main against the branch, were bimodal (1.3–5.6 ms) in both trees at
+  this load and resolve none of these differences; they are in the scratch log,
+  not quoted. Routes, the review's battery (18 statements × default settings,
+  `SET threads`, `memory_limit`, `TimeZone`, `search_path`, `integer_division`,
+  `default_order`), 2.0.1 and 1.5.6, eager and background: 126 of 126 cells the
+  same route as main in all four, every branch answer native's.
+- Suites (DuckDB 2.0.1 / 2.0.0 / 1.5.6): test_wrapper 2410 / 2410 / 2180 ok, 0
+  failing (the branch gave 1953 / 1953 / 1925; skips 7 / 7 / 1, one of them the
+  Python-function case, which needs numpy — run in a numpy venv on 2.0.1 it is
+  50 / 50); test_shell 76, test_residency_policy 131, test_ast_compat 9 on each.
+  One earlier run under load 33 failed `big starved` (an upload-pacing timing
+  check); it passed in the full run above. Both reviews' probes (t0–t18, battery, the first review's t0–t17) on 2.0.1, 2.0.0 and 1.5.6: every one ends in native's rows and names, native's error or the expected decline, except (a) five that cannot run as written — t14_rt reads a private attribute that no longer exists, t5_cost indexes an absent argument, t15_parse raises DuckDB's own division error on 2.0 by design, t17 / t17b set `'uppercase'`, which 1.5.6 rejects, and t13_twodb on 1.5.6 opened a file a 2.0 run had just written; (b) `default_collation = 'nocase'` via SET GLOBAL in background mode, where both answers are DuckDB's own (route `collation`) and differ only in which spelling stands for a group — the second review logged the same; (c) the max_expression_depth case above, found here and fixed. Routes against main f6e21a3 (the battery: 18 statements under default settings and `SET threads`, `memory_limit`, `TimeZone`, `search_path`, `integer_division`, `default_order`), 2.0.1 and 1.5.6, eager and background: 126 of 126 cells the same route in all four, every answer native's. Not run on the NVIDIA machine; the wrapper is shared, so
+  the CUDA path gets the same change with no CUDA work.
 
 ## 2026-11-27 — Four rule-2 fixes on one tree, and count_if over a group with no answer
 
@@ -6966,6 +7346,158 @@ merged tree (load 1.4–1.8) put every side, baseline included, at 3.6–3.9 ms
 against 3.7 ms native with routes that differ between processes of the same
 wrapper. Nothing in the fixes was found to change how Q15 is decided, which is
 not proof that nothing does: it stays open, for a quiet machine to settle.
+
+## 2026-11-27 — Settings across handles on the same tree, one join defect, two gate artefacts
+
+The settings branch (decisions that carry the settings they depend on and are
+checked before every device statement, lanes named after their lane settings,
+an audited function allow-list, catalog generations, cursors that share the
+family's decisions) was merged onto the four rule-2 fixes. Its textual
+conflicts were the ones a trial merge had predicted; the work was in making the
+mechanisms compose.
+
+**One net around routing.** The settings branch had its own net
+(`_route_guarded`, which turned any `duckdb.Error` into a decline) beside the
+literals fix's. `duckdb.InterruptException` is a `duckdb.Error`, so that net
+would have answered an interrupted statement natively; and it did not drop the
+resident sets before a write whose routing raised. There is one net now: a
+`_SettingsMoved` re-decides once; anything else that raises leaves the
+statement to DuckDB, except an interrupt (re-raised) — and a write drops the
+resident sets first, as before.
+
+**Three invalidation mechanisms, one story** (written down in
+TRANSPARENT_DESIGN §4.25 beside the renderer rule): writes the family sees move
+`_write_seq` and every lookup — the connection's cache, a literal variant and
+now the family's shared decisions — passes the same bounds test; writes it
+does not see move a set's epoch and the zone-map bounds are read again before
+the set is uploaded (packed keys and BIGINT columns a DOUBLE literal was
+admitted on), the decision taken again through `_decide_now` (so it carries its
+settings) and replaced in the shared decisions too (a fresh cursor would
+otherwise adopt the old one back); names and settings move the catalog and
+settings generations, checked before every device statement. Whatever drops a
+decision now releases the packed sets only it named and clears the remembered
+routing failures — `_bump_catalog` used to drop the decisions before
+`_invalidate_all` had collected their packed sets.
+
+**Literal binding and settings.** A decision whose WHERE literal DuckDB bound
+now records `old_implicit_casting`, `dialect_compatibility_mode` and
+`max_expression_depth`, and the binding caches are keyed on values read on the
+connection rather than on a parent's copy. Toggling every boolean and
+enumerated setting on 1.5.6, 2.0.0 and 2.0.1 over 21 probe terms changed no
+comparison type, cast or cast value; only `max_expression_depth = 8` changed
+whether the probe binds at all. So the list is what binding is defined by, not
+a difference measured.
+
+**The settings check's cost** (one round trip per device statement, as the
+owner chose; a warm 2M-row GROUP BY, median of 300, load 2.2–2.6): 125–151 µs
+on 2.0.1 and 87–92 µs on 1.5.6, against a floor of 51 / 56 µs for `SELECT 1`
+and 99 / 83 µs for the same read as a prepared statement — 4 to 7 names, read
+together. That is 5–9% of a 1.6–3 ms statement; the measured rule (§9.1) is
+charged it.
+
+**A join that raised at fetch time** (gate `e1c7dd45a357`). General form: a
+device key join whose GROUP BY key is a dictionary key (a DECIMAL, alone or
+with a VARCHAR) and also a WHERE column, with no integer payload (count(*)
+only). The key column then became a predicate lane and took slot k of the
+probe-side set; `gpu_join_materialize` read that slot as the set's key, and the
+joined set came out without its BIGINT predicate lane. `execute()` fell back to
+DuckDB after the rewritten statement failed; `sql()` raised to the caller at
+fetch. VARCHAR dictionary keys, integer and DATE keys and every form with an
+integer payload were fine (24 statements, each through both paths). The join column now
+takes slot k of a probe-side set whenever a predicate lane would have (it is a
+plain BIGINT lane, what slot k holds for every other probe-side set). Contained
+in `_join.plan_residency`; no extension change. Why the extension's
+materialisation drops a predicate read from slot k of a set that also holds a
+tuple-text lane was not traced in C++.
+
+**Two gate artefacts, proved and fixed in the gate.** `780254190a9b`: native
+DuckDB alone printed the zero group of a DOUBLE key as `-0.0` on some runs and
+`0.0` on others (2.0.1, 4 and 16 threads; one group, 102 rows of -0.0 and 383
+of 0.0); the gate's text comparison now folds a zero's sign in FLOAT / DOUBLE
+columns of grouping statements only, as its typed comparison already did.
+`9fcaf6a34b54` / `c08bca128bc6`: in `SELECT DISTINCT c_d383 AS x … ORDER BY
+CAST(x AS VARCHAR)` the `x` inside the cast is the table's column, DuckDB
+orders by `first(x)` per distinct row, and native alone gave 6 (2.0.1) and 8
+(1.5.6) different orders, none by the output; the generator now marks such
+an order (a name inside an expression or qualified, that names a table column
+no output is) as not judged in order, and under a LIMIT accepts any rows of
+native's answer without the LIMIT, as many as native returned. A parenthesised
+name `(x)` is not such an expression: it binds the alias first, like a bare
+name (measured on both versions), and a first version of the rule that
+included it produced one false difference of its own in the full gate
+(`5a5983571f8e`, a tie at `LIMIT 5`), passed on replay once it was left out.
+`release_gate_selftest.py` pins all of this and fails on the unfixed gate.
+
+**Interrupts are the user's, at every helper query.** An independent review
+injected DuckDB's InterruptException into the Nth query the wrapper makes on
+the user's connection while it routes one statement: on the previous merge 107
+of those points were swallowed (the statement finished natively) and some left
+a lasting decline (a big-table verdict of `threshold`, a DESCRIBE or renderer
+failure kept as `error` / `shape`, an eager upload left `not_resident`).
+Every broad handler in the wrapper now calls `_interrupt.raise_if_interrupt()`
+first (95 handlers across seven modules), so the interrupt leaves before
+anything is cached; an eager upload that is interrupted drops what it built and
+puts the set (and any source it was building) back to waiting, with no attempt
+counted and no refusal remembered. On the residency worker's own thread an
+interrupt is the worker's (it interrupts its own cursor to yield to a user
+statement) and is handled there as before, never raised into the foreground; a
+user's `con.interrupt()` targets only the user's connection, not the upload
+cursor. The injection over five statements (185 points) now gives 0 swallowed
+and 0 lasting declines; on 8d76e3b the same test gives 126 and 47.
+
+**The gate keeps the review's areas covered.** New modes: `review` (literals
+that differ only by whitespace inside a quoted or dollar-quoted string or a
+quoted identifier, run one after the other on one connection; DATE / TIMESTAMP
+spellings DuckDB rejects and Python's `fromisoformat` accepts; a FILTER whose
+aggregate input raises for the rows it filters out; joins whose ON clause holds a
+literal, one of which empties the join), `review-lazy` (those joins through
+`sql()`), `write-read` (a `sql()` relation re-read after a write; a write
+through `from_query()`), `interrupt` (the injection above, per helper query).
+All but `interrupt` fail on this tree, as the review found, and are listed in
+the new baseline under their own areas until the branch that fixes them is
+merged.
+
+**One baseline for both backends.** The first `--full` run on CUDA (an RTX
+4090, DuckDB 2.0.1) printed all 21 of its failures as NEW: every baseline entry
+listed `METAL` only, so none matched — and by id they were exactly the Metal
+picture (17 settings-across-handles, the two name-binding artefacts, the join
+defect, the ±0.0 key, whose replay there showed native printing -0.0 and
+another plain DuckDB run printing 0.0). An entry now records where it fails per
+backend (`"on": {"METAL": [...], "CUDA": [...]}`, read from the old flat lists
+for older entries) and is matched only on a backend it lists, under that
+backend's versions; NEW, STALE and "listed but not run" are counted per
+backend. `--merge-baseline BASELINE --from RESULTS` records another machine's
+results file (which now carries its DuckDB version and backend) without
+running anything, and a statement that fails on one backend and passes on the
+other is printed in a banner and fails the merge and any run until a merge has
+recorded it as a backend difference. The self-test covers matching, the merge,
+the per-backend counts and the banner.
+
+**Results on this tree** (Apple Silicon, Metal; loads beside each). The four
+suites pass on 2.0.1, 2.0.0 and 1.5.6 (test_wrapper 4046 / 4046 / 3816 checks,
+shell 76, residency policy 131, AST 9 of 9; load 1.5–2.3), and test_wrapper
+passes under pandas 3.1.1 / pyarrow 26.0.1 / numpy 2.5.5 too (4049 and 3819
+checks; load 2.8–3.8). Every fix's matrix and reproduction and the reviewers'
+probe sets show only their known artefacts; the where-literals matrix and the
+edge matrices give exactly the stage-1 coverage once the family's shared
+decisions are cleared between cases too (join 5355, global 44152, group 27330
+OK) — the drop seen without that was the harness adopting a decision back. The
+correctness gate, `--full` after the last change, on 2.0.1 (load 1.6–2.8) and
+1.5.6 (3.0–4.6): 32,376 tasks each, 18 failures, every one in a review class
+(5 whitespace literals, 4 temporal spellings, 3 FILTER errors, 1 join emptied
+by its ON literal, 5 write-then-read); no other NEW; every one of the 1,154
+entries of the previous baseline passes on both versions, so the baseline
+shrinks to those 18; the `interrupt` mode passes. The speed gate (`--quick`
+against 0.7.5, `--allow-noisy`, load 1.6 at the start) is not clean: four short
+device joins are slower than 0.7.5 by 0.35–0.6 ms (Q4, Q5, Q17, Q22 through
+`execute()`, 1.11–1.21x on 2–3 ms; reproduced in a focused run). It is the
+settings check: on a warm statement in one process the two trees differ by
+0.22–0.29 ms, and the one extra query is the read of the decision's settings
+— 9 to 14 names for these joins, 180–244 µs on 2.0.1 against 52 µs for
+`SELECT 1` (each `current_setting` costs 13–15 µs to bind on 2.0.1, 6 on
+1.5.6; unqualified, as a list or as a prepared statement it costs the same
+within 20%). A fresh cursor is faster than 0.7.5 (`SELECT 1` 0.15 against 0.84
+ms, the 2M-row GROUP BY 5.5 against 8.1 ms).
 
 ## Open questions
 

@@ -37,6 +37,7 @@ the deadline: readiness is delayed by at most `quiet_max_s` per such step,
 never withheld.
 """
 from __future__ import annotations
+from . import _interrupt
 
 import json
 import math
@@ -275,6 +276,15 @@ class SetState:
     refused_budget: Optional[int] = None
     refused_room_seq: int = -1
     refused_min_age: float = -1.0     # ... and the anti-thrash window it was taken under
+    # §5.11 of TRANSPARENT_DESIGN: the session settings this set's lanes are
+    # computed under — set only for a set whose upload has DuckDB compute a lane
+    # (a computed lane, a join result uploaded as one set); None for a set of
+    # plain column lanes, a row-count sentinel or a join materialised on the
+    # device, which no setting changes. The upload cursor is brought to exactly
+    # these values — only those that differ are SET — once per upload session of
+    # the set, before its first statement (the worker's cursor runs nothing else
+    # in between).
+    env: Optional[Dict[str, object]] = None
 
     @property
     def session_name(self) -> str:
@@ -459,21 +469,39 @@ class ResidencyManager:
     def note_candidate(self, tag: str, upload_sql: str, fqn: str = "",
                        deps: Optional[List[str]] = None, steps: Optional[List[str]] = None,
                        est_bytes: int = 0, upload_name: str = "", store_key: str = "",
-                       store_lanes: Optional[List[str]] = None, post_sql: Optional[List[str]] = None) -> SetState:
+                       store_lanes: Optional[List[str]] = None, post_sql: Optional[List[str]] = None,
+                       env: Optional[Dict[str, object]] = None) -> SetState:
         """A rewritable shape over a non-resident set was seen. With `steps`
         the set is derived from `deps` (note those first). `est_bytes` is what
-        the set is expected to cost on the device (§5.5, the memory budget)."""
+        the set is expected to cost on the device (§5.5, the memory budget).
+        `env`: the session settings its lanes must be computed under (§5.11)."""
         with self._cv:
             s = self._sets.get(tag)
             if s is None:
                 s = SetState(tag=tag, upload_sql=upload_sql, fqn=fqn,
                              deps=list(deps or []), steps=list(steps or []))
                 self._sets[tag] = s
-            elif fqn and not s.fqn:
+            if env and not s.env:
+                # only a set whose upload has DuckDB compute a lane is noted with an
+                # env, and its tag carries the env's digest: one tag, one env
+                s.env = dict(env)
+            if fqn and not s.fqn:
                 s.fqn = fqn
             if est_bytes:
                 s.est_bytes = int(est_bytes)      # the table may have grown since the last sighting
             if s.state in ("missing", "stale", "failed", "pending"):
+                # The sets it is derived from may be other sets now: a table a
+                # subquery lane reads was replaced (a new oid, so a new sentinel), and
+                # the set's own name — the lane's text over the same table — did not
+                # change. Kept from the first sighting, the old sentinel was never
+                # rebuilt, the guard asserted against the new one, and the statement
+                # fell back on every execution (eager) or never became resident
+                # (background) — measured on main after the connection's own
+                # CREATE OR REPLACE TABLE of that table.
+                if deps is not None:
+                    s.deps = list(deps)
+                if steps is not None:
+                    s.steps = list(steps)
                 # What the next upload must fetch may have changed (lanes evicted or
                 # landed meanwhile), so a sighting's recipe replaces the one the set
                 # holds — including an empty upload statement, which for a store-backed
@@ -905,6 +933,7 @@ class ResidencyManager:
             # stage B: the store's columns are what the views cost (a view reports 0)
             crows = run("SELECT store, \"column\", bytes, epoch_ms(last_used_at) AS used_ms FROM gpu_store_columns()")
         except Exception as e:
+            _interrupt.raise_if_interrupt()
             self._log(f"memory budget: gpu_residents() failed ({str(e)[:80]}); uploading without a check")
             return None
         live = {r[0]: r for r in rows}
@@ -945,6 +974,7 @@ class ResidencyManager:
             rows = run("SELECT name, origin, bytes FROM gpu_residents()")
             crows = run("SELECT store, \"column\", bytes FROM gpu_store_columns()")
         except Exception:
+            _interrupt.raise_if_interrupt()
             return None
         live = {r[0]: r for r in rows}
         cols = {(r[0], r[1]): (int(r[2] or 0), None) for r in crows}
@@ -1076,6 +1106,7 @@ class ResidencyManager:
                     run("SELECT gpu_drop_column('%s', '%s')" % (key[0].replace("'", "''"),
                                                                 key[1].replace("'", "''")))
                 except Exception as e:
+                    _interrupt.raise_if_interrupt()
                     self._log(f"memory budget: could not evict column {key}: {str(e)[:80]}")
                     return False
                 cols.pop(key, None)
@@ -1098,6 +1129,7 @@ class ResidencyManager:
             try:
                 run("SELECT gpu_drop_resident('%s')" % key.replace("'", "''"))
             except Exception as e:
+                _interrupt.raise_if_interrupt()
                 self._log(f"memory budget: could not evict {key}: {str(e)[:80]}")
                 return False
             live.pop(key, None)
@@ -1176,6 +1208,7 @@ class ResidencyManager:
             rows = run("SELECT \"column\" FROM gpu_store_columns() WHERE store = '%s'"
                        % s.store_key.replace("'", "''"))
         except Exception:
+            _interrupt.raise_if_interrupt()
             return True
         have = {r[0] for r in rows}
         return all(l in have or ("k#" + l) in have for l in s.store_lanes)
@@ -1188,6 +1221,7 @@ class ResidencyManager:
         try:
             row = run("SELECT state FROM gpu_residents() WHERE name = '%s'" % s.tag.replace("'", "''"))
         except Exception:
+            _interrupt.raise_if_interrupt()
             return True
         return bool(row) and row[0][0] == "ready"
 
@@ -1225,6 +1259,7 @@ class ResidencyManager:
             with self._lock:
                 s.bytes = total
         except Exception:
+            _interrupt.raise_if_interrupt()
             pass
 
     def memory(self) -> Dict[str, object]:
@@ -1253,10 +1288,59 @@ class ResidencyManager:
                     "refusals": self.refusals, "refusals_held": self.refusals_held,
                     "sets": out}
 
+    @staticmethod
+    def apply_env(cur, env: Optional[Dict[str, object]]) -> None:
+        """Bring `cur` to the session settings `env` (§5.11): one read of their
+        values in force there, then a `SET SESSION` for each that differs and
+        nothing for the rest — a connection under `lock_configuration` that is
+        already where it must be is never asked to change anything. Raises if a
+        value cannot be put in force; the set must then not be built there."""
+        if not env:
+            return
+        names = list(env)
+        row = cur.execute("SELECT " + ", ".join(f"system.main.current_setting('{n}')" for n in names)).fetchone()
+        for n, have in zip(names, row):
+            want = env[n]
+            if ("" if have is None else have) == want:
+                continue
+            lit = ("true" if want else "false") if isinstance(want, bool) else \
+                (str(want) if isinstance(want, int) else "'" + str(want).replace("'", "''") + "'")
+            cur.execute(f"SET SESSION {n} = {lit}")
+
     # ---- synchronous upload (residency='eager', and tests) ----
     def upload_now(self, tag: str, run: Callable[[str], None]) -> bool:
         """One statement over the whole table on the caller's connection: the
-        caller asked for it (eager), so it runs beside nothing."""
+        caller asked for it (eager), so it runs beside nothing.
+
+        It runs inside the user's statement, so an interrupt of that statement
+        lands on it: the interrupt is the user's and is raised (_interrupt), and
+        nothing of the half-built set is kept — its device residue is dropped and
+        the set (and any source this call was building) goes back to waiting for
+        its next sighting, with no attempt counted and no refusal remembered."""
+        before = {t: (st.state, st.attempts) for t, st in self._sets.items()}
+        try:
+            return self._upload_now(tag, run)
+        except BaseException as e:
+            if not _interrupt.is_interrupt(e):
+                raise
+            for t, st in list(self._sets.items()):
+                if st.state not in ("uploading", "failed", "ready") or before.get(t) == (st.state, st.attempts):
+                    continue
+                if st.state == "ready" and before.get(t, ("",))[0] != "ready":
+                    continue            # a source that landed before the interrupt is a whole set
+                try:
+                    self._purge(run, st, "interrupted")
+                except BaseException:   # noqa: BLE001 — a second interrupt: the user's already
+                    pass
+                with self._lock:
+                    prev = before.get(t)
+                    st.attempts = prev[1] if prev else 0
+                    st.state = "pending"
+                    st.error = ""
+                    st.refused_epoch = -1
+            raise
+
+    def _upload_now(self, tag: str, run: Callable[[str], None]) -> bool:
         s = self.get(tag)
         if s is None:
             return False
@@ -1267,7 +1351,7 @@ class ResidencyManager:
                 self.refusals_held += 1
                 return False
         for d in s.deps:
-            if not self.is_ready(d) and not self.upload_now(d, run):
+            if not self.is_ready(d) and not self._upload_now(d, run):
                 ds = self.get(d)
                 with self._lock:
                     # a source refused by the memory budget: this set is refused for the same reason
@@ -1311,6 +1395,7 @@ class ResidencyManager:
             for stmt in s.post_sql:
                 run(stmt)
         except Exception as e:
+            _interrupt.raise_if_interrupt()
             err = str(e)
             if "GPUDB_UPLOAD_DISCARDED" in err:
                 with self._lock:
@@ -1373,11 +1458,13 @@ class ResidencyManager:
         try:
             run("SELECT gpu_upload_abort('%s')" % s.session_name.replace("'", "''"))
         except Exception:
+            _interrupt.raise_if_interrupt()
             pass
         if not s.store_key:
             try:
                 run("SELECT gpu_drop_resident('%s')" % s.tag.replace("'", "''"))
             except Exception:
+                _interrupt.raise_if_interrupt()
                 pass
         left = self._residue(run, s)
         if left:
@@ -1399,6 +1486,7 @@ class ResidencyManager:
             rows = run("SELECT name FROM gpu_residents() WHERE name = '%s'" % s.tag.replace("'", "''"))
             left.extend(str(r[0]) for r in rows)
         except Exception:
+            _interrupt.raise_if_interrupt()
             pass
         left.extend(self._drop_host_lanes(run, s))
         return left
@@ -1415,6 +1503,7 @@ class ResidencyManager:
                        "WHERE store = '%s' AND on_gpu IS NOT NULL AND NOT on_gpu"
                        % s.store_key.replace("'", "''"))
         except Exception:
+            _interrupt.raise_if_interrupt()
             return []                       # an older extension has no such column
         gone = []
         for r in rows:
@@ -1424,6 +1513,7 @@ class ResidencyManager:
                     % (s.store_key.replace("'", "''"), lane.replace("'", "''")))
                 gone.append(f"{lane} of {s.store_key} (host-placed)")
             except Exception:
+                _interrupt.raise_if_interrupt()
                 pass
         if gone:
             with self._lock:
@@ -1896,6 +1986,7 @@ class ResidencyManager:
         try:
             cur.execute("SELECT gpu_upload_abort(?)", [s.session_name]).fetchall()
         except Exception:
+            _interrupt.raise_if_interrupt()
             pass
         self._deallocate(cur, plan)
 
@@ -1939,6 +2030,7 @@ class ResidencyManager:
         try:
             cur.execute(f"DEALLOCATE {plan}").fetchall()
         except Exception:
+            _interrupt.raise_if_interrupt()
             pass
 
     def _extension_ready(self, cur, s: SetState) -> Optional[int]:
@@ -1955,6 +2047,7 @@ class ResidencyManager:
                               [s.tag]).fetchone()
             return int(row[1]) if row and row[0] == "ready" else None
         except Exception:
+            _interrupt.raise_if_interrupt()
             return None
 
     def _session(self, cur, s: SetState, epoch: int) -> str:
@@ -2210,7 +2303,22 @@ class ResidencyManager:
                         s.error = str(e)[:200]
                         continue
                 cur = self._upload_cursor
+                env = s.env
             run = lambda q, _c=cur: _c.execute(q).fetchall()      # noqa: E731  (sub-millisecond, no device work)
+            if env:
+                try:
+                    self.apply_env(cur, env)
+                except Exception as e:
+                    # lanes computed under other values than the ones they are
+                    # named after would answer for settings they were not built
+                    # under: the set is refused like any upload that raised
+                    err = f"the upload cursor would not take the session settings the lanes need: {str(e)[:160]}"
+                    with self._cv:
+                        s.state = "failed"
+                        s.error = err
+                        self._note_refusal_locked(s, err)
+                        self._cv.notify_all()
+                    continue
             if not self._make_room(run, s):
                 with self._lock:
                     self._note_refusal_locked(s, s.error)

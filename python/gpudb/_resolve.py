@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 import duckdb
+from . import _interrupt
 
 def _one(result):
     """The one row of a one-row read, with the result read to its end.
@@ -147,6 +148,7 @@ def _column_stats_struct(con, ident: Identity, col: str) -> Optional[ColumnStats
     try:
         s = _one(con.execute(f'SELECT CAST(stats({_qi(col)}) AS JSON) FROM {ident.fqn} LIMIT 1'))
     except Exception:
+        _interrupt.raise_if_interrupt()
         return None
     if not s or s[0] is None:
         return None
@@ -177,6 +179,7 @@ def column_stats(con, ident: Identity, col: str) -> Optional[ColumnStats]:
     try:
         s = _one(con.execute(f'SELECT stats({_qi(col)}) FROM {ident.fqn} LIMIT 1'))
     except Exception:
+        _interrupt.raise_if_interrupt()
         return None
     if not s or s[0] is None:
         return None

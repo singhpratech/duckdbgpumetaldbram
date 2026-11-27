@@ -27,6 +27,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
+from . import _interrupt
 from ._rewrite import Decline, IDENT_FOLD, Plan, _STRING_TYPES, decimal_scale
 from . import _rewrite, _scope
 from ._resolve import Identity
@@ -158,6 +159,7 @@ def is_join_statement(tree_json: str) -> bool:
         node = (j.get("statements") or [{}])[0].get("node") or {}
         return (node.get("from_table") or {}).get("type") == "JOIN"
     except Exception:
+        _interrupt.raise_if_interrupt()
         return False
 
 
@@ -414,7 +416,8 @@ def _kind_of(typ: str) -> str:
     return "i"
 
 
-def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object]] = None) -> JoinResidency:
+def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object]] = None,
+                   env: str = "") -> JoinResidency:
     """Lane bookkeeping. A lane id is ('key',) | ('val',) | ('null',) |
     ('pred', virtual column) | ('fk', table index, real column). `computed`
     (§4.10): virtual columns that are expressions over one table's columns;
@@ -473,6 +476,18 @@ def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object
         # has no column for it (the key column stands in — nothing reads a NULL payload)
         ints = [i for i in ids if need[i][2] == "i" and i != ("null",)]
         k = first if first is not None else (ints[0] if ints else None)
+        if first is None and k is not None and k[0] == "pred":
+            # A predicate lane in slot k of a probe-side set is read back by
+            # gpu_join_materialize as that set's KEY lane, and when the set also
+            # carries a tuple-text key (a dictionary key, which is a VARCHAR lane
+            # here) the joined set came out with no BIGINT predicate lane: the WHERE
+            # program's 'i0' then raised at execution, through sql() at fetch time
+            # (gate e1c7dd45a357: a DECIMAL dictionary key that is also a WHERE
+            # column, count(*) only). A join column is a plain BIGINT lane and is
+            # what slot k holds for every other probe-side set: it takes the slot.
+            fk = next((i for i in ints if i[0] == "fk"), None)
+            if fk is not None:
+                k = fk
         if k is None:
             raise Decline("shape", "no integer lane for a join set")
         rest_ints = [i for i in ints if i != k]
@@ -530,6 +545,8 @@ def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object
                 cols.append(lid[1])
             else:
                 cols.append(lid[2])
+        # (the base set's name is read by the extension and keeps its form; a
+        # computed lane in it carries the lane settings in its own name)
         tag = t.ident.tag(cols) + ":join"
         store_lanes = []
         for nm, lid, e, kd in zip(cols, order, exprs, kinds):
@@ -550,7 +567,10 @@ def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object
     # ---- the chain ----
     desc = json.dumps({"tables": [b.tag for b in base],
                        "steps": [(s.parent, s.parent_col, s.child, s.child_col) for s in low.steps],
-                       "final": [list(f) for f in finals]}, sort_keys=True)
+                       "final": [list(f) for f in finals],
+                       # `env`: a digest of the lane settings the set is built under (the
+                       # wrapper's §5.11) — a set built under other values is another set
+                       "env": env}, sort_keys=True)
     digest = hashlib.sha1(desc.encode()).hexdigest()[:16]
     final_tag = tables[low.root].ident.tag(plan.upload_columns) + ":join-" + digest
     cur_name = base[low.root].tag
@@ -860,7 +880,8 @@ def lower_upload(tree_json: str,
                          from_text=from_text, edge_where=edge_where)
 
 
-def plan_upload_residency(low: LoweredUpload, plan: Plan, computed: Dict[str, object]) -> JoinResidency:
+def plan_upload_residency(low: LoweredUpload, plan: Plan, computed: Dict[str, object],
+                          env: str = "") -> JoinResidency:
     """One uploaded set over the join's result + one row-count sentinel per table."""
     tables = low.tables
     # §4.12: a global aggregate has no key column to project
@@ -870,7 +891,7 @@ def plan_upload_residency(low: LoweredUpload, plan: Plan, computed: Dict[str, ob
     src = low.derived(names, computed, with_rowid=True)
     desc = json.dumps({"from": low.from_text, "where": low.edge_where,
                        "lanes": [computed[n].probe_sql if n in computed else low.qualified(n) for n in names],
-                       "tables": [t.ident.fqn for t in tables]}, sort_keys=True)
+                       "tables": [t.ident.fqn for t in tables], "env": env}, sort_keys=True)
     digest = hashlib.sha1(desc.encode()).hexdigest()[:16]
     tag = tables[low.root].ident.tag(plan.upload_columns) + ":joinu-" + digest
     plan.tag = tag
