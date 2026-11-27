@@ -3,13 +3,16 @@ every statement passing through classification, name resolution, the
 template cache and the rewrite before DuckDB sees it."""
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import math
 import os
 import re
+import sys
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,7 +21,7 @@ import duckdb
 
 from . import _interrupt
 from . import (_aggs, _ast_compat, _classify, _ctes, _exprs, _flatten, _functions, _join, _literals, _resolve,
-               _rewrite, _split, _syntax, _thresholds, _views)
+               _rewrite, _split, _sqlkey, _syntax, _thresholds, _views)
 from ._residency import DEVICE_ERROR, MEMORY_ERROR, ResidencyManager
 from ._resolve import _one
 
@@ -65,6 +68,9 @@ _NO_EXTENSION = ("the gpudb extension is not loaded on this connection — insta
 _LITERAL_RULES: Dict[str, Any] = {}
 # (settings, the SQL of one literal's cast) -> the value DuckDB cast it to
 _LITERAL_VALUES: Dict[str, Any] = {}
+# (DATE | TIMESTAMP, literal text) -> the lane image DuckDB's cast gives, or
+# "error: ..." where DuckDB rejects the text (Connection._check_temporal_literals)
+_TEMPORAL_VALUES: Dict[Tuple[str, str], Any] = {}
 
 
 _SCALAR_LITERAL_WORDS = ("constant", "threshold", "IN list with no representable value")
@@ -77,6 +83,105 @@ def _scalar_literal_decline(info: Dict[str, Any]) -> bool:
     'HAVING threshold ...', 'IN list with no representable value', ...)?"""
     return (info.get("reason") in ("shape", "overflow", "decimal")
             and any(w in str(info.get("detail") or "") for w in _SCALAR_LITERAL_WORDS))
+
+
+# ---- the caller's frame (§3.3): Python objects named in FROM ----
+# DuckDB resolves a FROM name that is not in the catalog against Python
+# objects: the locals, then the globals, of the Python frame that is current
+# when its entry point is called — that frame alone (measured on 1.5.6, 2.0.0
+# and 2.0.1; `python_scan_all_frames` is off). Through the wrapper that frame
+# was the wrapper's own, so `con.sql("SELECT sum(a) FROM rel")` raised where
+# DuckDB reads `rel`. The user's statement is therefore handed to DuckDB from
+# a frame that looks like the caller's: one code object, evaluated with the
+# caller's globals and a view of its locals, named after the caller's file and
+# line (DuckDB quotes them in its "not suitable for replacement scans" error).
+# The code's one constant is a per-thread holder, so the frame carries no name
+# of the wrapper's own; the holder is emptied when the call returns.
+# A frame's co_filename is the module path as it was imported (it keeps a
+# `tests/../gpudb` spelling of sys.path), so every spelling of the package
+# directory is compared, not only the normalised one.
+_PKG_DIR = tuple(dict.fromkeys(d + os.sep for d in (os.path.dirname(__file__), os.path.dirname(os.path.abspath(__file__)),
+                                                  os.path.dirname(os.path.realpath(__file__)))))
+_SHELL_FILES = (os.sep + "_shell.py", os.sep + "__main__.py")
+_AS_CALLER = threading.local()
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    _AS_CALLER_CODE = compile("(0).f(*(0).a, **(0).k)", "<gpudb>", "eval")
+_AS_CALLER_CODE = _AS_CALLER_CODE.replace(co_consts=tuple(
+    _AS_CALLER if (type(x) is int and x == 0) else x for x in _AS_CALLER_CODE.co_consts))
+_AS_CALLER_CODES: Dict[Tuple[str, int], Any] = {}
+# what a statement typed into the gpudb shell sees: no Python name but the
+# `__builtins__` every module's globals carry — eval requires the key, and
+# DuckDB imports Python modules through it while it binds a statement
+_NO_NAMES: Dict[str, Any] = {"__builtins__": builtins}
+
+
+class _CallerLocals:
+    """The caller's locals as DuckDB reads them — read through the frame only
+    when DuckDB asks (it does so only for a FROM name the catalog does not
+    have), so a statement that needs no Python object costs nothing here, and
+    what it finds is what `frame.f_locals` holds at that moment, as natively."""
+    __slots__ = ("_frame",)
+
+    def __init__(self, frame):
+        self._frame = frame
+
+    def keys(self):
+        return self._frame.f_locals.keys()
+
+    def items(self):
+        return self._frame.f_locals.items()
+
+    def values(self):
+        return self._frame.f_locals.values()
+
+    def __getitem__(self, key):
+        return self._frame.f_locals[key]
+
+    def __contains__(self, key):
+        return key in self._frame.f_locals
+
+    def get(self, key, default=None):
+        return self._frame.f_locals.get(key, default)
+
+    def __iter__(self):
+        return iter(self._frame.f_locals)
+
+    def __len__(self):
+        return len(self._frame.f_locals)
+
+
+def _as_caller(fn, *a, **kw):
+    """`fn(*a, **kw)` — a DuckDB entry point given the user's statement — run
+    from a frame DuckDB reads as the caller's: the first frame outside this
+    package. A statement that arrives through the gpudb shell has no Python
+    caller and sees no Python names."""
+    f = sys._getframe(1)
+    shell = False
+    while f is not None and f.f_code.co_filename.startswith(_PKG_DIR):
+        if f.f_code.co_filename.endswith(_SHELL_FILES):
+            shell = True
+        f = f.f_back
+    if f is None or shell:
+        g, loc, key = _NO_NAMES, {}, ("<gpudb>", 1)
+    else:
+        g = f.f_globals
+        if "__builtins__" not in g:
+            g = dict(g)                      # eval would add the key to the caller's own dict
+        loc, key = _CallerLocals(f), (f.f_code.co_filename, f.f_lineno)
+    f = None
+    code = _AS_CALLER_CODES.get(key)
+    if code is None:
+        code = _AS_CALLER_CODE.replace(co_filename=key[0], co_firstlineno=max(1, key[1] or 1))
+        if len(_AS_CALLER_CODES) >= 512:
+            _AS_CALLER_CODES.clear()
+        _AS_CALLER_CODES[key] = code
+    h = _AS_CALLER
+    h.f, h.a, h.k = fn, a, kw
+    try:
+        return eval(code, g, loc)
+    finally:
+        h.f = h.a = h.k = None
 
 
 def _is_interrupt(e: BaseException) -> bool:
@@ -104,8 +209,6 @@ def _maybe_aggregate(sql: str, single_global: bool = False) -> bool:
 _SELECT_START_RE = re.compile(r"^\s*(SELECT|FROM|VALUES)\b", re.IGNORECASE)
 _TABLE_REF_RE = re.compile(r'\bFROM\s+((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)){0,2})', re.IGNORECASE)
 _MAX_STATEMENT_BYTES = 16 * 1024
-_LITERAL_RE = re.compile(r"""('(?:[^']|'')*')|(\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)""")
-_WS_RE = re.compile(r"\s+")
 STALE_MARKER = "GPUDB_STALE"
 # ... and what a pushed top-k's tie guard says when it stops (_rewrite.ties_qualify):
 # the k it was rendered for and the column the ORDER BY named.
@@ -825,7 +928,16 @@ class Connection:
         self._settings_key = "|".join(str(v) for v in s.values())
         if moved:
             self._drop_plans()
+            self._drop_parses()
         return moved
+
+    def _drop_parses(self) -> None:
+        """The parses kept per exact text (the cache key, the last tree) are
+        DuckDB's parse under the settings as they were: on 2.0 `integer_division`
+        turns `/` into `//` and `preserve_identifier_case` the names' case in
+        json_serialize_sql (measured on 2.0.1; 1.5.6 parses the same)."""
+        self.__dict__.pop("_ser_memo", None)
+        self.__dict__.get("_key_cache", {}).clear()
 
     def _ensure_settings(self) -> None:
         root = self._root()
@@ -1184,6 +1296,8 @@ class Connection:
                        residency=self._residency_mode, floor_rows=self._floor_rows,
                        log=self._log, _parent=self)
         c._thresholds = getattr(self, "_thresholds", True)
+        if self.__dict__.get("_rel_seen") == _RELATION_WRITES[0]:
+            c._rel_seen = _RELATION_WRITES[0]     # it copied settings that are current (_relation_write_check)
         return c
 
     def duplicate(self) -> "Connection":
@@ -1253,10 +1367,77 @@ class Connection:
         self._invalidate_all("executemany")
         self._manager.statement_begin()
         try:
-            self._raw.executemany(query, parameters)
+            _as_caller(self._raw.executemany, query, parameters)
         finally:
             self._manager.statement_end()
         return self
+
+    # §5.9: the rest of duckdb's surface that runs SQL or changes the catalog.
+    # `from_query` runs a non-SELECT as-is, exactly as `sql()` does, so it is
+    # `sql()` (below); the others invalidate before they run, as a write does.
+    def abort(self, *a, **kw):
+        self._invalidate_all("rollback")
+        self._tx_open = False
+        return self._raw.abort(*a, **kw)
+
+    # The function catalog is the database's, not this handle's: every other
+    # handle's decisions and its record of which functions may stand in a lane
+    # go too, through the same count a relation's write moves.
+    def load_extension(self, *a, **kw):
+        self._invalidate_all("LOAD")
+        self._refresh_after = True            # the settings may grow as well
+        try:
+            return self._raw.load_extension(*a, **kw)
+        finally:
+            _RELATION_WRITES[0] += 1
+            self._function_stability = None
+            self._after()
+
+    def create_function(self, *a, **kw):
+        self._invalidate_all("create_function")
+        try:
+            return self._raw.create_function(*a, **kw)
+        finally:
+            _RELATION_WRITES[0] += 1
+            self._function_stability = None   # a lane may not read the new definition from a cache
+
+    def remove_function(self, *a, **kw):
+        self._invalidate_all("remove_function")
+        try:
+            return self._raw.remove_function(*a, **kw)
+        finally:
+            _RELATION_WRITES[0] += 1
+            self._function_stability = None
+
+    def _relation_write_check(self) -> None:
+        """A relation can write: `insert`, `insert_into`, `create` / `to_table`,
+        `update`, `create_view` / `to_view`, and `query(name, sql)` runs any
+        SQL. Those run inside DuckDB where the wrapper never sees them, and on
+        an in-memory database no file moves to say so (§5.9). The methods are
+        counted where they are called (_hook_relation_writes), process-wide
+        since a relation does not say which connection it came from; a
+        connection that sees the count move invalidates everything before its
+        next statement, as for a foreign write, and reads the settings again
+        (`query` can SET)."""
+        now = _RELATION_WRITES[0]
+        if self.__dict__.get("_rel_seen") == now:
+            return
+        self._rel_seen = now
+        if getattr(self._manager, "_gpudb_rel_seen", None) != now:
+            # the first member of the family to see it drops the family's sets
+            self._manager._gpudb_rel_seen = now
+            self._log("a relation wrote through DuckDB's relational API — resident sets dropped")
+            self._invalidate_all("a write through a relation")
+            self._resnap_after = False               # a file change of that write is noticed on its own
+        else:
+            self._drop_local_caches()                # another member caught up; this one's decisions go too
+        self._function_stability = None              # `create_function` / `load_extension` move the count too
+        try:
+            self._refresh_settings()
+        except Exception as e:
+            _interrupt.raise_if_interrupt()
+            if _is_interrupt(e):
+                raise
 
     def _note_timing(self, ms: float, query=None, parameters=None) -> None:
         """Rule 1, measured: the thresholds PREDICT the win; the process is the
@@ -1542,7 +1723,7 @@ class Connection:
                 # it inside the timed region, so the measured rule 1 sees it.
                 run = self._planned(sql) if (self._last.rewritten and not parameters and self._last_plannable
                                              and sql == self._last.sql) else sql
-                self._raw.execute(run, parameters)
+                _as_caller(self._raw.execute, run, parameters)
                 _ms = (time.perf_counter() - t0) * 1000.0
                 if self._last.rewritten:
                     # §5.11: the settings read is a cost only the rewritten
@@ -1561,18 +1742,18 @@ class Connection:
                     device_ms = (time.perf_counter() - t0) * 1000.0
                     self._on_ties(e)
                     t1 = time.perf_counter()
-                    self._raw.execute(query, parameters)
+                    _as_caller(self._raw.execute, query, parameters)
                     self._note_ties_loss(device_ms, (time.perf_counter() - t1) * 1000.0)
                 elif self._last.rewritten and STALE_MARKER in str(e):
                     self._on_stale(sql)
-                    self._raw.execute(query, parameters)
+                    _as_caller(self._raw.execute, query, parameters)
                 elif self._last.rewritten and "INTERRUPT" not in str(e).upper():
                     # Rule 2: the user's statement is the ORIGINAL one. Whatever went wrong in the
                     # rewritten form (a device allocation that failed, a set dropped behind the
                     # wrapper's back, a bug), DuckDB answers the original — and if that raises too,
                     # it is DuckDB's own error for the user's own statement.
                     self._on_rewrite_error(e)
-                    self._raw.execute(query, parameters)
+                    _as_caller(self._raw.execute, query, parameters)
                 else:
                     raise
         finally:
@@ -1902,7 +2083,7 @@ class Connection:
         try:
             try:
                 self._guard_now()
-                rel = self._raw.sql(sql, **kw)
+                rel = _as_caller(self._raw.sql, sql, **kw)
                 # the relation binds here; reading its columns is what forces
                 # that bind to have happened, so a rewritten statement that
                 # cannot even bind fails inside this call. (The guard itself
@@ -1922,23 +2103,24 @@ class Connection:
                     # the relation is handed back unread, so there is no native
                     # time here; the next execution of the template brings one
                     self._note_ties_loss(getattr(self, "_ties_device_ms", 0.0), None)
-                    return self._raw.sql(query, **kw)
+                    return _as_caller(self._raw.sql, query, **kw)
                 if self._last.rewritten and STALE_MARKER in str(e):
                     self._on_stale(sql)
-                    return self._raw.sql(query, **kw)
+                    return _as_caller(self._raw.sql, query, **kw)
                 if self._last.rewritten and "INTERRUPT" not in str(e).upper():
                     # Rule 2, as in execute(): the user's statement is the ORIGINAL
                     # one. Whatever went wrong in the rewritten form, DuckDB answers
                     # the original — and if that raises too, it is DuckDB's own error
                     # for the user's own statement.
                     self._on_rewrite_error(e)
-                    return self._raw.sql(query, **kw)
+                    return _as_caller(self._raw.sql, query, **kw)
                 raise
         finally:
             self._manager.statement_end()
             self._after()
 
     query = sql
+    from_query = sql
 
     def _after(self) -> None:
         if self._refresh_after:
@@ -2402,6 +2584,7 @@ class Connection:
         self._last_tags = []
         self._last_inner_note = ""
         self._uploaded_now = False
+        self._relation_write_check()
         if not isinstance(query, str):
             self._last.reason = "shape"
             return query
@@ -2480,6 +2663,16 @@ class Connection:
     def _rewrite_select(self, sql: str) -> Optional[str]:
         if self._tx_open:
             self._last.reason = "transaction"
+            return None
+        if getattr(self._root(), "_shared_memory", False):     # a cursor's cursor too
+            # §5.9: `duckdb.connect(':memory:name')` anywhere in the process
+            # opens THIS database, and its writes leave no trace the wrapper can
+            # read — no file moves, and a plain connection's UPDATE keeps the
+            # row count the guard compares. Nothing is rewritten here.
+            self._last.reason = "off"
+            self._last.detail = ("a named in-memory database (':memory:<name>') can be written by any "
+                                 "connection in the process without a trace the wrapper can read, so "
+                                 "DuckDB answers every statement on it")
             return None
         if self._backend in ("", "CPU"):
             self._last.reason = "backend"
@@ -2675,6 +2868,15 @@ class Connection:
             except Exception as e:
                 _interrupt.raise_if_interrupt()
                 self._log(f"nested rewrite failed: {str(e)[:160]}")
+                if isinstance(e, duckdb.CatalogException):
+                    # a name the statement reads is not a table here — a Python
+                    # object DuckDB reads from the caller's scope (§3.3)
+                    self._last.reason = "not_found"
+                    self._last.detail = ("a SELECT inside the statement is rewritable, but DuckDB does not "
+                                         "bind the whole statement on its own (" + str(e).splitlines()[0][:160]
+                                         + "); it answers it as written")
+                    self._nested_cache[key] = (self._last.reason, self._last.detail)
+                    return None
                 self._nested_cache[key] = False
                 self._last.reason = "shape"
                 return None
@@ -2845,6 +3047,23 @@ class Connection:
         return sql
 
     _AGG_SPELLING_RE = re.compile(r"\bFILTER\s*\(|\bcount_if\s*\(|\bbool_(?:and|or)\s*\(", re.IGNORECASE)
+    _FILTER_RE = re.compile(r"\bFILTER\s*\(", re.IGNORECASE)
+
+    def _constant_casts(self, value: dict, target: dict) -> bool:
+        """Does DuckDB cast this text constant to `target` without error? A
+        constant's cast does not depend on the row, so if it succeeds now it
+        succeeds on every row (_aggs._never_raises)."""
+        tsql = _literals.type_sql(target)
+        v = value.get("value")
+        if tsql is None or (value.get("type") or {}).get("id") != "VARCHAR" or not isinstance(v, str):
+            return False
+        try:
+            self._raw.execute("SELECT CAST('" + v.replace("'", "''") + "' AS " + tsql + ")").fetchall()
+            return True
+        except duckdb.Error as e:
+            if _is_interrupt(e):
+                raise
+            return False
 
     def _normalise_aggs(self, sql: str) -> str:
         """§4.19: FILTER aggregates, count_if and bool_and / bool_or as the
@@ -2854,7 +3073,14 @@ class Connection:
             return sql
         try:
             want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
-            out = _aggs.normalise(self._serialize(sql), [w[0] for w in want])
+            # a FILTER becomes a CASE only where the CASE cannot hide an error
+            # DuckDB raises (_aggs.filters_cannot_raise, on the bound plan)
+            filters_ok = True
+            if self._FILTER_RE.search(sql):
+                filters_ok = _aggs.filters_cannot_raise(
+                    _one(self._raw.execute("SELECT json_serialize_plan(?, optimize := false)", [sql]))[0],
+                    self._constant_casts)
+            out = _aggs.normalise(self._serialize(sql), [w[0] for w in want], filters_ok)
             if out is None:
                 return sql
             cand = self._deserialize(out)
@@ -3449,19 +3675,34 @@ class Connection:
             return True
         return False
 
-    @staticmethod
-    def _normalise(sql: str) -> Tuple[str, Tuple[str, ...]]:
-        lits: List[str] = []
+    _KEY_CACHE_MAX = 1024
 
-        def sub(m):
-            lits.append(m.group(0))
-            return "'?'" if m.group(1) else "?"
-        return _WS_RE.sub(" ", _LITERAL_RE.sub(sub, sql)).strip(), tuple(lits)
+    def _normalise(self, sql: str) -> Tuple[str, Tuple[str, ...]]:
+        """(template, literals): the cache key of a statement (_sqlkey). A
+        literal slot is only what DuckDB's own parse holds as a constant at
+        that position; whitespace inside quotes, quoted names, comments and
+        type parameters is the template's. Kept per exact text: the parse it
+        may need is asked once per text."""
+        cache = self.__dict__.setdefault("_key_cache", {})
+        out = cache.get(sql)
+        if out is None:
+            out = _sqlkey.template(sql, lambda s: json.loads(self._serialize(s)))
+            if len(cache) >= self._KEY_CACHE_MAX:
+                cache.clear()
+            cache[sql] = out
+        return out
 
     def _serialize(self, sql: str) -> str:
         # one tree shape for every reader: DuckDB 2.0's is converted to the
-        # 1.4/1.5 shape here, the single place a tree enters (see _ast_compat)
-        return _ast_compat.normalise_json(_one(self._raw.execute("SELECT json_serialize_sql(?)", [sql]))[0])
+        # 1.4/1.5 shape here, the single place a tree enters (see _ast_compat).
+        # The parse is a function of the text alone, so the last one is kept:
+        # the cache key (_normalise) reads the tree the fold has just asked for.
+        memo = self.__dict__.get("_ser_memo")
+        if memo is not None and memo[0] == sql:
+            return memo[1]
+        out = _ast_compat.normalise_json(_one(self._raw.execute("SELECT json_serialize_sql(?)", [sql]))[0])
+        self._ser_memo = (sql, out)
+        return out
 
     def _deserialize(self, tree: str) -> str:
         return _one(self._raw.execute("SELECT json_deserialize_sql(?)",
@@ -3860,6 +4101,7 @@ class Connection:
         bounds (plan.term_bounds, read with the decision's statistics) stay
         inside +-2^53; the plan then records that it read them
         (plan.bounds_used), so a write anywhere in the family re-takes it."""
+        self._check_temporal_literals(plan)
         bounds = (plan.term_bounds or {}).get
 
         def used(c):
@@ -3893,6 +4135,42 @@ class Connection:
             return ""
         vals = self._read(names)
         return "|".join(f"{n}={vals[n]!r}" for n in names)
+
+    def _check_temporal_literals(self, plan: _rewrite.Plan) -> None:
+        """Every DATE / TIMESTAMP literal the matcher read in Python
+        (Plan.temporal_lits) is read by DuckDB too, and the plan stands only
+        where DuckDB takes the same text to the same lane image. A text DuckDB
+        rejects (`DATE '20200101'`, `TIMESTAMP '2020-01-01 10'`) raises
+        natively, so the statement is DuckDB's; a text it reads otherwise is
+        too. Run for the decision and for every re-plan with new literals, so a
+        literal is never used before DuckDB has read it. The cast does not
+        depend on a session setting (measured under three TimeZone values on
+        1.5.6, 2.0.0 and 2.0.1), so its answer is kept per (type, text) for
+        the process — whose DuckDB is one version."""
+        for typ, text, image in getattr(plan, "temporal_lits", None) or []:
+            key = (typ, text)
+            got = _TEMPORAL_VALUES.get(key)
+            if got is None:
+                lit = "'" + text.replace("'", "''") + "'"
+                q = (f"SELECT epoch_us(CAST({lit} AS TIMESTAMP))" if typ == "TIMESTAMP"
+                     else f"SELECT CAST(CAST({lit} AS DATE) - DATE '1970-01-01' AS BIGINT)")
+                try:
+                    got = int(_one(self._raw.execute(q))[0])
+                except duckdb.Error as e:
+                    if _is_interrupt(e):
+                        raise
+                    got = "error: " + str(e).splitlines()[0][:100]
+                except (TypeError, ValueError, OverflowError) as e:
+                    got = f"error: {type(e).__name__}"
+                if len(_TEMPORAL_VALUES) > 4096:
+                    _TEMPORAL_VALUES.clear()
+                _TEMPORAL_VALUES[key] = got
+            if isinstance(got, str):
+                raise _rewrite.Decline("shape", f"DuckDB does not read the {typ} literal '{text[:40]}' "
+                                                f"({got[7:]}), so the statement is DuckDB's")
+            if got != image:
+                raise _rewrite.Decline("shape", f"DuckDB reads the {typ} literal '{text[:40]}' as another "
+                                                f"value than the wrapper's parser does")
 
     def _bind_literals(self, pending) -> None:
         """Bind the pending terms the way DuckDB binds them in the statement —
@@ -4552,6 +4830,12 @@ class Connection:
         except Exception as e:
             _interrupt.raise_if_interrupt()
             self._log(f"describe failed: {e}")
+            if isinstance(e, duckdb.CatalogException):
+                # a FROM name that is not a table here: a Python object DuckDB
+                # reads from the caller's scope (§3.3), or DuckDB's own error
+                return Decision(False, "not_found",
+                                why="DuckDB does not bind the statement the way it was planned ("
+                                    + str(e).splitlines()[0][:160] + "); it answers it as written")
             return Decision(False, "error")
         if global_agg:
             # §4.12: from here the plan has no GROUP BY, and the key lane goes
@@ -4888,4 +5172,53 @@ def connect(database: str = ":memory:", read_only: bool = False, config: Optiona
                      floor_rows=floor_rows, idle_ms=idle_ms, log=log, memory_budget=memory_budget,
                      read_only=read_only)
     con._thresholds = thresholds
+    # §5.9: ':memory:' alone is private to this connection; ':memory:<name>' is
+    # the process's shared instance of that name
+    con._shared_memory = isinstance(database, str) and database.startswith(":memory:") and database != ":memory:"
+    _hook_relation_writes()
+    con._rel_seen = con._manager._gpudb_rel_seen = _RELATION_WRITES[0]
     return con
+
+
+# §5.9: how many calls of a DuckDBPyRelation method that can write — and of
+# create_function / remove_function / load_extension, which change the
+# database's function catalog under every handle — have returned in this
+# process (Connection._relation_write_check)
+_RELATION_WRITES = [0]
+_RELATION_WRITE_METHODS = ("insert", "insert_into", "create", "to_table", "update", "create_view", "to_view")
+
+
+def _hook_relation_writes() -> None:
+    """Count every call of a relation method that writes data or the catalog.
+    The methods are wrapped on the class, once per process: a relation stays a
+    real DuckDBPyRelation (a replacement scan `FROM rel` and isinstance both
+    still see one), and nothing but the count changes. `query(name, sql)` runs
+    any SQL, so it counts unless the SQL is one SELECT."""
+    cls = getattr(duckdb, "DuckDBPyRelation", None)
+    if cls is None or getattr(cls, "_gpudb_counted", False):
+        return
+
+    def counted(orig, read_only=None):
+        def call(self, *a, **kw):
+            try:
+                return _as_caller(orig, self, *a, **kw)   # DuckDB reads the caller's frame
+            finally:
+                if read_only is None or not read_only(a, kw):
+                    _RELATION_WRITES[0] += 1
+        call.__name__ = getattr(orig, "__name__", "call")
+        call.__doc__ = getattr(orig, "__doc__", None)
+        return call
+
+    def select_only(a, kw):
+        q = kw.get("sql_query", a[1] if len(a) > 1 else None)
+        return isinstance(q, str) and ";" not in q and bool(_SELECT_START_RE.match(q))
+    try:
+        for name in _RELATION_WRITE_METHODS:
+            orig = getattr(cls, name, None)
+            if orig is not None:
+                setattr(cls, name, counted(orig))
+        if getattr(cls, "query", None) is not None:
+            setattr(cls, "query", counted(cls.query, select_only))
+        cls._gpudb_counted = True
+    except (AttributeError, TypeError):
+        pass

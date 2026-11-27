@@ -2,8 +2,10 @@
 Plain script: `python3 python/tests/test_wrapper.py` (no pytest needed);
 also collected by pytest if present. Needs a built extension (build-macos or
 build-linux) or GPUDB_EXTENSION_PATH."""
+import functools
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -2468,6 +2470,8 @@ def run():
     infinite_temporal_checks()
     where_literal_checks()
     integration_checks()
+    rule1_review_checks()
+    replacement_scan_checks()
     overload_checks()
     rewrite_error_checks()
     budget_checks()
@@ -2482,7 +2486,70 @@ def run():
     catalog_lane_checks()
     set_drop_checks()
     cross_cursor_checks()
+    merged_review_checks()
     return report()
+
+
+def merged_review_checks():
+    """Where the settings work and the review's fixes meet: a SET that arrives
+    through `from_query` or a relation's `query`, a parse kept per text across
+    a setting that changes the parse, and a named in-memory database reached
+    through a cursor's cursor."""
+    print("== settings x review fixes")
+    setup = ("CREATE OR REPLACE TABLE mr AS SELECT (i % 7)::BIGINT AS k, (i % 1000)::BIGINT AS v, "
+             "CASE WHEN i % 3 = 0 THEN 'b' ELSE 'A' END AS s FROM range(200000) r(i)")
+    q_order = "SELECT k, sum(v) AS t FROM mr GROUP BY k ORDER BY t"
+    q_div = "SELECT k, sum(v) / 7 AS h FROM mr GROUP BY k ORDER BY k"
+    for how in ("from_query", "relation.query", "raw"):
+        c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+        n = duckdb.connect()
+        c.execute(setup)
+        n.execute(setup)
+        for _ in range(3):
+            c.execute(q_order).fetchall()
+        dev_before = c.last_rewrite()["rewritten"]
+        st = "SET default_order = 'desc'"
+        if how == "from_query":
+            c.from_query(st)
+        elif how == "relation.query":
+            c.sql("SELECT 1 AS one").query("z", st)
+        else:
+            c._raw.execute(st)               # behind the wrapper's back: the per-statement check sees it
+        n.execute(st)
+        got, want = c.execute(q_order).fetchall(), n.execute(q_order).fetchall()
+        check(got == want, f"merged: a SET through {how} reaches the next statement's answer "
+                           f"(device before: {dev_before}, after: {c.last_rewrite()['rewritten']})")
+        cur = c.cursor()
+        check(cur.execute(q_order).fetchall() == want, f"merged: ... and a cursor's (SET through {how})")
+        c.close()
+        n.close()
+    c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    n = duckdb.connect()
+    c.execute(setup)
+    n.execute(setup)
+    outs = []
+    for flip in ("false", "true", "false"):
+        for x in (c, n):
+            x.execute(f"SET integer_division = {flip}")
+        for _ in range(2):
+            got = c.execute(q_div).fetchall()
+        want = n.execute(q_div).fetchall()
+        outs.append(got == want and [d[1] for d in c.description] == [d[1] for d in n.description])
+    check(all(outs), f"merged: one text under integer_division false / true / false answers as natively ({outs})")
+    c._raw.execute("SET integer_division = true")      # unseen this time
+    n.execute("SET integer_division = true")
+    check(c.execute(q_div).fetchall() == n.execute(q_div).fetchall(),
+          "merged: ... and when the SET is made behind the wrapper's back")
+    c.close()
+    n.close()
+    name = f":memory:gpudb_mr_{os.getpid()}"
+    A = gpudb.connect(name, residency="eager", floor_rows=0, thresholds=False)
+    A.execute(setup)
+    cc = A.cursor().cursor()
+    cc.execute(q_order).fetchall()
+    check(cc.last_rewrite()["reason"] == "off",
+          f"merged: a cursor's cursor on a named in-memory database is DuckDB's too ({cc.last_rewrite()['reason']})")
+    A.close()
 
 
 def overload_checks():
@@ -6913,6 +6980,692 @@ def cross_cursor_checks():
         envs = {str((st.env or {}).get(name)) for st in con._manager._sets.values() if st.env}
         check(len(envs) >= 2, f"cross cursor {name}: the upload cursor built lanes under both values ({sorted(envs)})")
         con.close()
+
+
+def _r1_result(c, sql, path):
+    """rows (sorted, typed) or the error class, for execute() or sql()."""
+    try:
+        if path == "sql":
+            rel = c.sql(sql)
+            rows, types = rel.fetchall(), [str(t) for t in rel.types]
+        else:
+            cur = c.execute(sql)
+            rows, types = cur.fetchall(), [str(d[1]) for d in cur.description]
+        return ("rows", sorted(map(repr, rows)), types)
+    except duckdb.Error as e:
+        return ("error", type(e).__name__)
+
+
+def _r1_same(con, ref, sql, paths=("execute", "sql")):
+    """Does the wrapper give native's answer on every path? (rows and types,
+    or the same error class)"""
+    return all(_r1_result(con, sql, p) == _r1_result(ref, sql, p) for p in paths)
+
+
+def _r1_strip(tree, mask_constants=False):
+    """A json_serialize_sql tree without source positions — and, with
+    mask_constants, without the constants' values: what is left is the shape."""
+    if isinstance(tree, dict):
+        if mask_constants and tree.get("class") == "CONSTANT":
+            return {"class": "CONSTANT"}
+        return {k: _r1_strip(v, mask_constants) for k, v in tree.items()
+                if k not in ("query_location", "query_location_length")}
+    if isinstance(tree, list):
+        return [_r1_strip(v, mask_constants) for v in tree]
+    return tree
+
+
+def rule1_review_checks():
+    """An independent review of the rule (a statement through gpudb answers
+    what DuckDB answers, and raises where DuckDB raises) found, and the
+    fixes cover:
+
+    * the template cache key dropped whitespace inside a dollar-quoted string
+      and a quoted name, and took a number inside a quoted name or a type's
+      parameters for a literal — `$$a  b$$` answered with `$$a b$$`'s rows,
+      `"t 2"` with `"t 1"`'s, `DECIMAL(12,4)` with `DECIMAL(10,2)`'s
+      (_sqlkey);
+    * a DATE / TIMESTAMP literal DuckDB rejects (`DATE '20200101'`) was read
+      by Python's parser and answered (Connection._check_temporal_literals);
+    * `agg(x) FILTER (WHERE f)` as `agg(CASE WHEN f THEN x END)` skipped the
+      evaluations DuckDB makes and raises on (_aggs.filters_cannot_raise);
+    * an uploaded join with no row left an eager set named but absent, and
+      `sql()` raised on it (_residency.upload_now);
+    * writes through `from_query`, a relation's `update` / `insert` /
+      `query(...)`, and a plain connection on a named in-memory database were
+      never seen (§5.9)."""
+    print("== rule-1 review: cache keys, temporal text, FILTER errors, empty joins, unseen writes")
+    con0 = fresh()
+    if not has_device(con0) or not getattr(con0, "_exact", False):
+        skip("rule-1 review checks: need the exact path on a GPU backend")
+        con0.close()
+        return
+    con0.close()
+
+    # ---- 1. the cache key: equal keys only for statements DuckDB parses alike ----
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    parse = {}
+
+    def tree(sql):
+        if sql not in parse:
+            try:
+                j = json.loads(con._raw.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
+                parse[sql] = None if j.get("error") else j
+            except duckdb.Error:
+                parse[sql] = None
+        return parse[sql]
+    holes = {
+        "SELECT k, sum(v) FROM t WHERE s = {} GROUP BY k": [
+            "$$a b$$", "$$a  b$$", "$$a\tb$$", "$$a\nb$$", "$t$a b$t$", "$t$a  b$t$", "$t$a $$ b$t$",
+            "'a b'", "'a  b'", "'a\tb'", "'it''s'", "'it''  s'", "'--x'", "'-- x'", "'/*x*/'", "'/* x */'",
+            "E'a\\' b'", "E'a\\'  b'", "e'a\\\\  b'", "N'a b'", "N'a  b'", "'a'\n'b'", "'a'\n\n'b'",
+            "'a\u00a0b'", "'a b'\u00a0", "$$a\u00a0b$$", "'1'", "'2'", "$$1$$",
+            "x'AA'", "x'AB'", "X'AA'", "b'101'", "B'101'", "x 'AA'"],
+        'SELECT k AS {}, sum(v) FROM t GROUP BY k': [
+            '"a b"', '"a  b"', '"a""b"', '"a"" b"', '"a 1"', '"a 2"', "a1", "a2", '"k\u00e9"', '"k\u00c9"',
+            "k\u00e9", '"stra\u00dfe"', '"strasse"', '"k\u00a0"', '"k "', '"k\u200b"', '"k"'],
+        "SELECT k, sum(v) FROM t {} GROUP BY k": [
+            "-- a b\n", "-- a  b\n", "/* a b */", "/* a  b */", "/* a /* b */ c */", "/* a /* b  */ c */",
+            "/* it's */", "-- it's\n", ""],
+        "SELECT k, sum(CAST(v AS DECIMAL({}))) FROM t GROUP BY k": [
+            "10,2", "12,4", "10, 2", "3,2", "18,0"],
+        "SELECT k, sum(v) FROM t WHERE v > {} GROUP BY k": [
+            "5", "6", "-5", "- 5", "-6", "1e3", "1E3", "1000", "1_000", "5.", ".5", "0.5", "1.5e2", "150"],
+        "SELECT k, sum(v){}FROM t GROUP BY k": [" ", "  ", "\t", "\n", "\u00a0", "\u2003", "\x0b",
+                                                "\u2028", "\u200b", "\ufeff", " \u00e9 "],
+        "SELECT k, sum(v) FROM t WHERE s = {} AND k > 1 GROUP BY k": [
+            "'\u00e9'", "'\u00df'", "'e\u0301'", "$$\u00e9$$", "'a\u00a0b'", "'a b'"],
+    }
+    collided, slot_not_constant, compared = [], [], 0
+    for tmpl, fills in holes.items():
+        stmts = [tmpl.format(f) for f in fills]
+        stmts = [s for s in stmts if tree(s) is not None]
+        keys = {s: con._normalise(s) for s in stmts}
+        for i, a in enumerate(stmts):
+            for b in stmts[i + 1:]:
+                compared += 1
+                same_parse = _r1_strip(tree(a)) == _r1_strip(tree(b))
+                if keys[a] == keys[b] and not same_parse:
+                    collided.append((a, b))
+                if keys[a][0] == keys[b][0] and keys[a][1] != keys[b][1] \
+                        and _r1_strip(tree(a), True) != _r1_strip(tree(b), True):
+                    slot_not_constant.append((a, b))
+    check(compared > 300 and not collided,
+          f"cache key: no two statements DuckDB parses differently share a key ({len(collided)} of {compared} "
+          f"pairs do: {collided[:2]})")
+    check(not slot_not_constant,
+          f"cache key: statements that share a template differ only in their constants ({slot_not_constant[:2]})")
+    a, b = "SELECT k, sum(v) FROM t WHERE v > 5 GROUP BY k", "SELECT k,  sum(v)\tFROM t WHERE v > 6   GROUP BY k"
+    check(con._normalise(a)[0] == con._normalise(b)[0] and con._normalise(a)[1] != con._normalise(b)[1],
+          "cache key: a number that is a constant is still a literal slot, and whitespace between tokens is not")
+    # DuckDB's positions are byte offsets: a constant after a non-ASCII name is still found
+    a, b = ('SELECT "k\u00e9" AS kk, sum(v) FROM t WHERE v > 5 AND s = \'\u00e9\' GROUP BY "k\u00e9"',
+            'SELECT "k\u00e9" AS kk, sum(v) FROM t WHERE v > 6 AND s = \'\u00df\' GROUP BY "k\u00e9"')
+    check(con._normalise(a)[0] == con._normalise(b)[0] and len(con._normalise(a)[1]) == 2,
+          "cache key: constants after a non-ASCII name are literal slots too")
+    con.close()
+
+    setup = """
+CREATE TABLE t AS SELECT (i % 7)::INTEGER AS k, (i % 50)::INTEGER AS v, (i % 50) * 1.25 AS dv,
+  CASE WHEN i % 3 = 0 THEN 'a b' WHEN i % 3 = 1 THEN 'a  b' ELSE 'a' || chr(9) || 'b' END AS s,
+  CASE WHEN i % 3 = 0 THEN 'abc' ELSE (i % 9)::VARCHAR END AS sn, i::BIGINT AS b,
+  DATE '2019-12-01' + (i % 60)::INTEGER AS d,
+  TIMESTAMP '2020-01-01 08:00:00' + to_minutes((i % 300)::BIGINT) AS ts
+FROM range(5000) r(i);
+CREATE TABLE "t 1" AS SELECT (i % 7)::INTEGER AS k, (i % 50)::INTEGER AS v FROM range(5000) r(i);
+CREATE TABLE "t 2" AS SELECT (i % 7)::INTEGER AS k, (i % 9)::INTEGER AS v FROM range(5000) r(i);
+"""
+    ref = duckdb.connect()
+    ref.execute(setup)
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    seq = ["SELECT k, sum(v) FROM t WHERE s = $$a b$$ GROUP BY k",
+           "SELECT k, sum(v) FROM t WHERE s = $$a  b$$ GROUP BY k",
+           "SELECT k, sum(v) FROM t WHERE s = $$a\tb$$ GROUP BY k",
+           "SELECT k, count_if(s = $$a b$$) FROM t GROUP BY k",
+           "SELECT k, count_if(s = $$a  b$$) FROM t GROUP BY k",
+           "SELECT k, sum(v) FROM t WHERE s <> $q$a b$q$ GROUP BY k",
+           "SELECT k, sum(v) FROM t WHERE s <> $q$a  b$q$ GROUP BY k",
+           "SELECT sum(v) FROM t WHERE s = $$a b$$",
+           "SELECT sum(v) FROM t WHERE s = $$a  b$$",
+           'SELECT k, sum(v) FROM "t 1" GROUP BY k',
+           'SELECT k, sum(v) FROM "t 2" GROUP BY k',
+           'SELECT k, sum(v) FROM "t 1" WHERE v > 3 GROUP BY k',
+           'SELECT k, sum(v) FROM "t 2" WHERE v > 3 GROUP BY k',
+           "SELECT k, sum(CAST(v AS DECIMAL(10,2))) FROM t GROUP BY k",
+           "SELECT k, sum(CAST(v AS DECIMAL(12,4))) FROM t GROUP BY k",
+           "SELECT k, sum(CAST(v AS DECIMAL(3,2))) FROM t GROUP BY k",
+           "SELECT k, min(CAST(dv AS DECIMAL(10,1))) FROM t GROUP BY k",
+           "SELECT k, min(CAST(dv AS DECIMAL(10,0))) FROM t GROUP BY k"]
+    wrong = [q for q in seq for _ in range(2) if not _r1_same(con, ref, q)]
+    check(not wrong, f"cache key: each statement answers its own question, after its look-alikes ({wrong[:2]})")
+    q = "SELECT k, sum(v) FROM t WHERE s = $$a b$$ GROUP BY k"
+    con.execute(q)
+    check(con.last_rewrite()["rewritten"], "cache key: a dollar-quoted literal still reaches the device")
+
+    # ---- 2. DATE / TIMESTAMP text DuckDB rejects ----
+    cases = [("SELECT k, sum(v) FROM t WHERE d >= DATE '{}' GROUP BY k", "2020-01-05",
+              ["20200101", "2020-W01-1", "2020-1-5x"]),
+             ("SELECT sum(v), count(*) FROM t WHERE d >= DATE '{}'", "2020-01-05", ["20200101", "2020W011"]),
+             ("SELECT k, sum(v) FROM t WHERE ts >= TIMESTAMP '{}' GROUP BY k", "2020-01-01 10:00:00",
+              ["2020-01-01 10", "2020-01-01 10:00:00,5", "20200101T100000", "2020-01-01T11", "2020-01-01 10.5",
+               "2020-01-01 1000", "2020-01-01t10:00:00"]),
+             ("SELECT k, count(*) FROM t WHERE ts < TIMESTAMP '{}' GROUP BY k ORDER BY 2 DESC, k LIMIT 3",
+              "2020-01-01 10:00:00", ["20200101T100000"])]
+    bad_fresh, bad_replan, n = [], [], 0
+    for tmpl, good, bads in cases:
+        for badt in bads:
+            n += 1
+            sql = tmpl.format(badt)
+            c1 = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            c1.execute(setup)
+            if not _r1_same(c1, ref, sql, ("execute",)):
+                bad_fresh.append(sql)
+            c1.close()
+            c2 = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            c2.execute(setup)
+            c2.execute(tmpl.format(good)).fetchall()
+            c2.execute(tmpl.format(good)).fetchall()
+            if not _r1_same(c2, ref, sql):
+                bad_replan.append(sql)
+            c2.close()
+    check(not bad_fresh, f"temporal text: DuckDB's error on the first sighting ({len(bad_fresh)} of {n}: {bad_fresh[:2]})")
+    check(not bad_replan, f"temporal text: ... and after the template ran with good text ({len(bad_replan)} of {n}: "
+                          f"{bad_replan[:2]})")
+    good_q = "SELECT k, sum(v) FROM t WHERE d >= DATE '2020-01-07' AND ts < TIMESTAMP '2020-01-01 11:30:00' GROUP BY k"
+    ok = _r1_same(con, ref, good_q)
+    con.execute(good_q)
+    check(ok and con.last_rewrite()["rewritten"], "temporal text: DuckDB's own spelling stays on the device")
+
+    # ---- 3. FILTER as CASE may not hide an error ----
+    raising = ["SELECT k, count_if(CAST(sn AS INTEGER) > 1) FILTER (WHERE sn <> 'abc') FROM t GROUP BY k",
+               "SELECT k, sum(CAST(sn AS INTEGER)) FILTER (WHERE sn <> 'abc') FROM t GROUP BY k",
+               "SELECT k, avg(CAST(sn AS INTEGER)) FILTER (WHERE sn <> 'abc') AS a FROM t GROUP BY k",
+               "SELECT k, max(CAST(sn AS INTEGER)) FILTER (WHERE sn <> 'abc') FROM t GROUP BY k",
+               "SELECT k, bool_or(CAST(sn AS INTEGER) > 3) FILTER (WHERE sn <> 'abc') FROM t GROUP BY k",
+               "SELECT sum(CAST(sn AS INTEGER)) FILTER (WHERE sn <> 'abc') FROM t",
+               "SELECT k, count(*) FILTER (WHERE sn <> 'abc' AND CAST(sn AS INTEGER) > 1) FROM t GROUP BY k",
+               "SELECT k, sum(v) FILTER (WHERE v > 1000 AND CAST(sn AS INTEGER) > 1) FROM t GROUP BY k",
+               "SELECT k, sum(v) FILTER (WHERE v < 1000 OR CAST(sn AS INTEGER) > 1) FROM t GROUP BY k",
+               "SELECT k, sum(v) FILTER (WHERE k > 100 AND v = 'abc') FROM t GROUP BY k",
+               "SELECT k, count(*) FILTER (WHERE v > 1000 AND b = 1.00000000000000000000000000000000001) FROM t GROUP BY k",
+               "SELECT k, count(*) FILTER (WHERE v BETWEEN 1000 AND 'abc') FROM t GROUP BY k",
+               "SELECT k, count(*) FILTER (WHERE v > 1000 AND d > DATE 'garbage') FROM t GROUP BY k",
+               "SELECT k, sum(100 // (v % 5)) FILTER (WHERE v % 5 <> 0) FROM t GROUP BY k"]
+    wrong = [q for q in raising for _ in range(2) if not _r1_same(con, ref, q)]
+    check(not wrong, f"FILTER: DuckDB's error (or rows) where the aggregate's argument or a filter arm raises "
+                     f"({len(wrong)}: {wrong[:2]})")
+    safe = ["SELECT k, sum(v) FILTER (WHERE s <> 'a b') FROM t GROUP BY k",
+            "SELECT k, count(*) FILTER (WHERE v > 3 AND v < 40) FROM t GROUP BY k",
+            "SELECT k, sum(v) FILTER (WHERE d >= DATE '2019-12-15' AND d < DATE '2020-01-01') FROM t GROUP BY k",
+            "SELECT k, count_if(v > 5) FILTER (WHERE k = 1) FROM t GROUP BY k",
+            "SELECT k, sum(v) FILTER (WHERE v BETWEEN 3 AND 9), max(b) FILTER (WHERE NOT (k = 2 OR v < 4)) FROM t GROUP BY k",
+            "SELECT k, sum(v) FILTER (WHERE CAST(sn AS INTEGER) > 1) FROM t WHERE sn <> 'abc' GROUP BY k",
+            "SELECT sum(v) FILTER (WHERE s <> 'a b' AND v > 2), count(*) FROM t"]
+    kept, wrong = [], []
+    for q in safe:
+        if not _r1_same(con, ref, q):
+            wrong.append(q)
+        con.execute(q)
+        kept.append(con.last_rewrite()["rewritten"] or con.last_rewrite()["reason"] == "not_resident")
+    check(not wrong, f"FILTER: native's rows for the shapes that cannot raise ({wrong[:2]})")
+    check(sum(kept) >= len(safe) - 1, f"FILTER: ... and they stay on the device ({sum(kept)} of {len(safe)})")
+    con.close()
+
+    # ---- 4. an uploaded join with no row ----
+    jsetup = """
+CREATE TABLE f AS SELECT (i % 50)::INTEGER AS k, (i % 97)::BIGINT AS v FROM range(20000) r(i);
+CREATE TABLE m AS SELECT (i % 25)::INTEGER AS k, (i % 3)::INTEGER AS g FROM range(100) r(i);
+CREATE TABLE e (k INTEGER, v BIGINT);"""
+    jref = duckdb.connect()
+    jref.execute(jsetup)
+    joins = ["SELECT m.g, count(*), sum(f.v) FROM f JOIN m ON f.k = m.k AND m.g = 7 GROUP BY m.g",
+             "SELECT count(*), sum(f.v), min(f.v) FROM f JOIN m ON f.k = m.k AND m.g = 7",
+             "SELECT m.g, sum(f.v) AS s FROM f JOIN m ON f.k = m.k AND m.g = 7 GROUP BY m.g ORDER BY s DESC LIMIT 2",
+             "SELECT k, sum(v), count(*) FROM e GROUP BY k",
+             "SELECT sum(v), count(*) FROM e WHERE v > 0"]
+    wrong, retried, back = [], [], []
+    for q in joins:
+        for path in ("sql", "execute"):
+            c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            c.execute(jsetup)
+            for _ in range(3):
+                if not _r1_same(c, jref, q, (path,)):
+                    wrong.append((path, q))
+            att = [p["attempts"] for t, p in c._manager.progress().items() if ":joinu-" in t or ":e:" in t]
+            if any(x > 1 for x in att):
+                retried.append((path, q, att))
+            c.execute("INSERT INTO m VALUES (1, 7)")
+            c.execute("INSERT INTO e VALUES (1, 5)")
+            c2 = duckdb.connect()
+            c2.execute(jsetup + "INSERT INTO m VALUES (1, 7); INSERT INTO e VALUES (1, 5);")
+            same = _r1_same(c, c2, q, (path,)) and _r1_same(c, c2, q, (path,))
+            back.append(same and c.last_rewrite()["rewritten"])
+            c2.close()
+            c.close()
+    check(not wrong, f"empty join: native's answer on sql() and execute(), the global form's one row included "
+                     f"({len(wrong)}: {wrong[:2]})")
+    check(not retried, f"empty join: the empty upload is remembered, not retried per statement ({retried[:2]})")
+    check(all(back), f"empty join: after a write that fills it the device answers again ({back.count(False)} not)")
+    jref.close()
+
+    # ---- 5. writes the wrapper did not see ----
+    wsetup = "CREATE TABLE t AS SELECT (i % 7)::INTEGER AS k, (i % 50)::INTEGER AS v FROM range(5000) r(i)"
+    wq = "SELECT k, sum(v), count(*) FROM t GROUP BY k ORDER BY k"
+    upd = "UPDATE t SET v = v + 1000 WHERE k = 3"
+    routes = [("con.from_query", lambda c: c.from_query(upd)),
+              ("cursor().from_query", lambda c: c.cursor().from_query(upd)),
+              ("table().update", lambda c: c.table("t").update({"v": duckdb.ColumnExpression("v") + 1000},
+                                                                 condition=duckdb.ColumnExpression("k") == 3)),
+              ("table().query UPDATE", lambda c: c.table("t").query("x", upd)),
+              ("sql(..).query UPDATE", lambda c: c.sql("SELECT 1").query("x", upd)),
+              ("relation .query CREATE OR REPLACE", lambda c: c.sql("SELECT 1").query(
+                  "x", "CREATE OR REPLACE TABLE t AS SELECT k, v + 7 AS v FROM t")),
+              ("table().insert", lambda c: c.table("t").insert([3, 5])),
+              ("values().insert_into", lambda c: c.values([3, 5]).insert_into("t"))]
+    stale = []
+    for name, act in routes:
+        for path in ("execute", "sql"):
+            c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+            c.execute(wsetup)
+            for _ in range(3):
+                c.execute(wq).fetchall()
+            act(c)
+            got = c.execute(wq).fetchall() if path == "execute" else c.sql(wq).fetchall()
+            if got != c._raw.execute(wq).fetchall():
+                stale.append((name, path))
+            c.close()
+    check(not stale, f"unseen writes: native's rows after a write through DuckDB's own API ({stale})")
+    rel = None
+    c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    c.execute(wsetup)
+    rel = c.sql("SELECT 42 AS x")
+    # (read on the raw connection: DuckDB's replacement scan looks in its immediate caller's frame)
+    check(isinstance(rel, duckdb.DuckDBPyRelation) and c._raw.execute("SELECT x FROM rel").fetchall() == [(42,)],
+          "unseen writes: a relation is still DuckDB's own (isinstance, a replacement scan reads it)")
+    c.close()
+    name = f":memory:gpudb_r1_{os.getpid()}"
+    A = gpudb.connect(name, residency="eager", floor_rows=0, thresholds=False)
+    A.execute(wsetup)
+    P = duckdb.connect(name, config={"allow_unsigned_extensions": "true"})
+    for _ in range(3):
+        A.execute(wq).fetchall()
+    declined = not A.last_rewrite()["rewritten"] and A.last_rewrite()["reason"] == "off"
+    P.execute(upd)
+    check(declined and A.execute(wq).fetchall() == P.execute(wq).fetchall(),
+          "unseen writes: a named in-memory database is DuckDB's to answer — a plain connection can write it")
+    P.close()
+    A.close()
+    ref.close()
+
+
+
+def _rs_out(x):
+    """A result read in full, or the error with its exact text."""
+    try:
+        return ("rows", sorted(map(repr, x.fetchall())) if x is not None else None)
+    except Exception as e:
+        return ("err", type(e).__name__, str(e))
+
+
+_RS_GLOBAL = None      # a module-level object the frames below may read
+
+
+def _rs_scenarios(con):
+    """Every kind of Python frame that can name an object in FROM. The same
+    code runs once per connection, so the line numbers DuckDB quotes in its
+    errors are the same on both sides."""
+    global _RS_GLOBAL
+    res = {}
+    _RS_GLOBAL = con.sql("SELECT 'global' AS w")
+
+    def fn_locals():
+        r = {}
+        rs_local = con.sql("SELECT 'local' AS w")       # noqa: F841
+        _RS_GLOBAL = con.sql("SELECT 'shadow' AS w")    # noqa: F841  (a local shadows the global)
+        rs_cat = con.sql("SELECT 'var' AS w")            # noqa: F841  (the catalog table of that name wins)
+        bad = 5                                          # noqa: F841
+        for key, q in (("local", "SELECT * FROM rs_local"), ("shadow", "SELECT * FROM _RS_GLOBAL"),
+                       ("catalog", "SELECT * FROM rs_cat"), ("missing", "SELECT * FROM rs_nope"),
+                       ("case", "SELECT * FROM RS_LOCAL"), ("unsuitable", "SELECT * FROM bad"),
+                       ("unsuitable_big", "SELECT b.k, sum(b.v) FROM rs_big b JOIN bad ON true GROUP BY b.k"),
+                       ("big_join_var", "SELECT b.k, sum(b.v), count(*) FROM rs_big b JOIN rs_local ON true GROUP BY b.k")):
+            try:
+                r["execute:" + key] = _rs_out(con.execute(q))
+            except Exception as e:
+                r["execute:" + key] = ("err", type(e).__name__, str(e))
+        for name in ("sql", "query", "from_query"):
+            try:
+                r[name] = _rs_out(getattr(con, name)("SELECT * FROM rs_local"))
+            except Exception as e:
+                r[name] = ("err", type(e).__name__, str(e))
+        cur = con.cursor()
+        try:
+            r["cursor.execute"] = _rs_out(cur.execute("SELECT * FROM rs_local"))
+        except Exception as e:
+            r["cursor.execute"] = ("err", type(e).__name__, str(e))
+        try:
+            r["cursor.sql"] = _rs_out(cur.sql("SELECT * FROM rs_local"))
+        except Exception as e:
+            r["cursor.sql"] = ("err", type(e).__name__, str(e))
+        try:
+            con.executemany("INSERT INTO rs_ins SELECT w || ? FROM rs_local", [["1"], ["2"]])
+            r["executemany"] = _rs_out(con.execute("SELECT * FROM rs_ins"))
+        except Exception as e:
+            r["executemany"] = ("err", type(e).__name__, str(e))
+        for name in ("table", "view"):
+            try:
+                r[name] = _rs_out(getattr(con, name)("rs_local"))
+            except Exception as e:
+                r[name] = ("err", type(e).__name__, str(e))
+        rel = con.sql("SELECT 1 AS y")
+        try:
+            r["relation.query"] = _rs_out(rel.query("z", "SELECT * FROM z, rs_local"))
+        except Exception as e:
+            r["relation.query"] = ("err", type(e).__name__, str(e))
+        try:
+            r["relation.join"] = _rs_out(rel.join(rs_local, "true"))
+        except Exception as e:
+            r["relation.join"] = ("err", type(e).__name__, str(e))
+        return r
+    res.update(fn_locals())
+
+    def helper(q):                                       # native reads THIS frame, not its caller's
+        try:
+            return _rs_out(con.execute(q))
+        except Exception as e:
+            return ("err", type(e).__name__, str(e))
+
+    def outer():
+        rs_h = con.sql("SELECT 'h' AS w")                # noqa: F841
+        return helper("SELECT * FROM rs_h")
+    res["helper one level up"] = outer()
+
+    def via_partial():
+        rs_p = con.sql("SELECT 'p' AS w")                # noqa: F841
+        try:
+            return _rs_out(functools.partial(con.execute, "SELECT * FROM rs_p")())
+        except Exception as e:
+            return ("err", type(e).__name__, str(e))
+    res["functools.partial"] = via_partial()
+
+    def via_lambda():
+        rs_l = con.sql("SELECT 'lam' AS w")
+        out = []
+        for f in (lambda: con.execute("SELECT * FROM rs_l"), lambda rs_l2=rs_l: con.execute("SELECT * FROM rs_l2")):
+            try:
+                out.append(_rs_out(f()))
+            except Exception as e:
+                out.append(("err", type(e).__name__, str(e)))
+        return out
+    res["lambda"] = via_lambda()
+
+    def closure():
+        rs_c = con.sql("SELECT 'cl' AS w")
+
+        def inner_ref():
+            rs_c                                         # a free variable this frame reads  # noqa: B018
+            try:
+                return _rs_out(con.execute("SELECT * FROM rs_c"))
+            except Exception as e:
+                return ("err", type(e).__name__, str(e))
+
+        def inner_noref():
+            try:
+                return _rs_out(con.execute("SELECT * FROM rs_c"))
+            except Exception as e:
+                return ("err", type(e).__name__, str(e))
+        return inner_ref(), inner_noref()
+    res["closure"] = closure()
+
+    def comprehension():
+        rs_cp = con.sql("SELECT 'cp' AS w")              # noqa: F841
+        try:
+            return [_rs_out(con.execute("SELECT * FROM rs_cp")) for _ in range(1)]
+        except Exception as e:
+            return ("err", type(e).__name__, str(e))
+    res["comprehension"] = comprehension()
+
+    def gen():
+        rs_g = con.sql("SELECT 'gen' AS w")              # noqa: F841
+        try:
+            yield _rs_out(con.execute("SELECT * FROM rs_g"))
+        except Exception as e:
+            yield ("err", type(e).__name__, str(e))
+    res["generator"] = list(gen())
+
+    class Body:
+        rs_k = con.sql("SELECT 'class' AS w")
+        try:
+            r = _rs_out(con.execute("SELECT * FROM rs_k"))
+        except Exception as e:
+            r = ("err", type(e).__name__, str(e))
+    res["class body"] = Body.r
+    g = {"con": con, "_rs_out": _rs_out}
+    loc = {"rs_x": con.sql("SELECT 'exec' AS w")}
+    src = ("try:\n    r = _rs_out(con.execute('SELECT * FROM rs_x'))\n"
+           "except Exception as e:\n    r = ('err', type(e).__name__, str(e))\n")
+    exec(src, g, loc)
+    res["exec with locals"] = loc["r"]
+    g2 = {"con": con, "_rs_out": _rs_out, "rs_x": con.sql("SELECT 'module' AS w")}
+    exec(src, g2)
+    res["exec, module level"] = g2["r"]
+    box = {}
+
+    def thread():
+        rs_t = con.sql("SELECT 'thread' AS w")           # noqa: F841
+        try:
+            box["r"] = _rs_out(con.cursor().execute("SELECT * FROM rs_t"))
+        except Exception as e:
+            box["r"] = ("err", type(e).__name__, str(e))
+    t = threading.Thread(target=thread)
+    t.start()
+    t.join()
+    res["another thread"] = box.get("r")
+    return res
+
+
+def replacement_scan_checks():
+    """Python objects named in FROM (DuckDB's replacement scans) read through
+    the wrapper exactly as natively: DuckDB looks in the locals, then the
+    globals, of the frame current when its entry point is called, and through
+    the wrapper that frame was the wrapper's own — `con.sql("SELECT sum(a)
+    FROM rel")` raised CatalogException where DuckDB returns the sum
+    (Connection._as_caller, §3.3)."""
+    import subprocess
+    print("== replacement scans: Python objects named in FROM, from every kind of frame")
+    setup = ("CREATE TABLE rs_cat AS SELECT 'catalog' AS w; CREATE TABLE rs_ins (w VARCHAR); "
+             "CREATE TABLE rs_big AS SELECT (i % 7)::INTEGER AS k, (i % 50)::INTEGER AS v FROM range(5000) r(i); "
+             "CREATE SCHEMA rs_s2; CREATE TABLE rs_s2.rs_bigx AS SELECT (i % 5)::INTEGER AS k, i::INTEGER AS v FROM range(5000) r(i)")
+    nat = duckdb.connect()
+    nat.execute(setup)
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    want, got = _rs_scenarios(nat), _rs_scenarios(con)
+    diff = [k for k in want if want[k] != got.get(k)]
+    check(not diff, f"replacement scans: native's rows and errors from {len(want)} frames and entry points "
+                    f"({len(diff)} differ: {[(k, str(got.get(k))[:90]) for k in diff[:3]]})")
+    check(want["execute:local"][0] == "rows" and want["execute:unsuitable"][1] == "InvalidInputException",
+          "replacement scans: the scenarios do reach DuckDB's replacement scan (rows, and its unsuitable-type error)")
+
+    # the device decision is about the catalog table, whatever a variable of that name holds
+    q = "SELECT k, sum(v) FROM rs_big GROUP BY k"
+    rs_big = con.sql("SELECT 1 AS k, 1000 AS v")         # noqa: F841
+    try:
+        con.execute(q).fetchall()
+        b = con.execute(q).fetchall()
+    except duckdb.Error as e:
+        b = str(e)
+    rw = con.last_rewrite()["rewritten"] if has_device(con) else True
+    check(sorted(b) == sorted(nat.execute(q).fetchall()) and rw,
+          "replacement scans: a variable named like a catalog table does not displace it, on the device too")
+    rs_bigx = con.sql("SELECT 1 AS k, 1000 AS v")        # noqa: F841
+    q = "SELECT k, sum(v) FROM rs_bigx GROUP BY k"        # rs_s2.rs_bigx is not on the search path
+    try:
+        got_x = con.execute(q).fetchall()
+    except duckdb.Error as e:
+        got_x = type(e).__name__
+    lr = con.last_rewrite()
+    check(got_x == [(1, 1000)] and not lr["rewritten"] and lr["reason"] == "not_found",
+          f"replacement scans: a variable named like a table outside the search path is the variable "
+          f"({got_x}, {lr['reason']})")
+    rel = con.sql("SELECT 2 AS k")                        # noqa: F841
+    q = "SELECT rel.k, q.s FROM rel JOIN (SELECT k, sum(v) AS s FROM rs_big GROUP BY k) q ON q.k = rel.k"
+    try:
+        got_n = con.execute(q).fetchall()
+    except duckdb.Error as e:
+        got_n = type(e).__name__
+    lr = con.last_rewrite()
+    check(got_n == [(2, 17465)] and lr["reason"] == "not_found" and "as written" in lr["detail"],
+          f"replacement scans: a statement whose outer FROM is a Python object is DuckDB's, and says why "
+          f"({lr['reason']}: {lr['detail'][:80]})")
+    q = "WITH rel AS (SELECT * FROM rs_big WHERE v > 3) SELECT k, sum(v) FROM rel GROUP BY k"
+    check(sorted(con.execute(q).fetchall()) == sorted(nat.execute(q).fetchall()),
+          "replacement scans: a CTE of the variable's name is the CTE")
+
+    # a variable named like anything the rewritten text holds is never read by it
+    forms = ["SELECT k, sum(v) FROM rs_big GROUP BY k",
+             "SELECT k, sum(v) AS s FROM rs_big WHERE v > 3 GROUP BY k HAVING sum(v) > 10 ORDER BY s DESC LIMIT 3",
+             "SELECT k, sum(v) * 2 AS s2, count(*) FROM rs_big GROUP BY k",
+             "SELECT sum(v) + 1, count(*) FROM rs_big WHERE k = 1",
+             "SELECT k, count(DISTINCT v) FROM rs_big GROUP BY k",
+             "SELECT k, sum(v) FILTER (WHERE v > 3) FROM rs_big GROUP BY k"]
+    names = set()
+    for f in forms:
+        for _ in range(2):
+            con.execute(f).fetchall()
+        names |= set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", con.last_rewrite()["sql"] or ""))
+    names -= {"rs_big", "k", "v"}
+    ns = {n: con.sql("SELECT 'collide' AS x") for n in names}
+    ns.update(con=con, forms=forms)
+    exec("try:\n    r = [sorted(con.execute(f).fetchall()) for f in forms]\n"
+         "except Exception as e:\n    r = str(e)\n", {"__builtins__": __builtins__}, ns)
+    check(ns["r"] == [sorted(nat.execute(f).fetchall()) for f in forms] and len(names) > 20,
+          f"replacement scans: {len(names)} names of the rewritten text, bound as variables, change nothing")
+
+    # a statement typed into the gpudb shell sees no Python name of the wrapper's
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    p = subprocess.run([sys.executable, "-m", "gpudb", "--no-timer", "-c", "SELECT * FROM json"],
+                       capture_output=True, text=True, env=env, timeout=120)
+    check("Table with name json does not exist" in (p.stdout + p.stderr),
+          f"replacement scans: the gpudb shell binds no Python name of its own ({(p.stdout + p.stderr).strip()[-90:]})")
+
+    # nothing of the caller is kept alive by the wrapper
+    import gc
+    import weakref
+
+    class Big:
+        pass
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        def call_and_raise(box):
+            big = Big()
+            box.append(weakref.ref(big))
+            rs_r = con.sql("SELECT 3 AS x")              # noqa: F841
+            try:
+                con.execute("SELECT * FROM rs_r").fetchall()
+            except duckdb.Error:
+                pass
+            try:
+                con.execute("SELECT * FROM rs_none")
+            except duckdb.Error:
+                pass
+            con.execute("SELECT * FROM rs_none_either")
+        box = []
+        try:
+            call_and_raise(box)
+        except duckdb.Error:
+            pass
+        released = box[0]() is None
+    finally:
+        if was:
+            gc.enable()
+    from gpudb import connection as _cn
+    check(released and getattr(getattr(_cn, "_AS_CALLER", None), "f", None) is None,
+          "replacement scans: the caller's frame and locals are released by reference counting alone")
+
+    # DataFrame-like objects: the same lookup, through every entry point, where
+    # the module is installed (each kind is skipped where it is not)
+    kinds = []
+    for mod, label, make in (
+            ("pandas", "pandas DataFrame", lambda m: m.DataFrame({"a": [1, 2, 3], "k": [1, 1, 2]})),
+            ("pyarrow", "pyarrow Table", lambda m: m.table({"a": [1, 2, 3], "k": [1, 1, 2]})),
+            ("pyarrow", "pyarrow RecordBatch", lambda m: m.record_batch({"a": [1, 2, 3], "k": [1, 1, 2]})),
+            ("pyarrow.dataset", "pyarrow dataset", lambda m: m.dataset(__import__("pyarrow").table({"a": [1, 2, 3], "k": [1, 1, 2]}))),
+            ("numpy", "numpy dict of arrays", lambda m: {"a": m.array([1, 2, 3]), "k": m.array([1, 1, 2])}),
+            ("numpy", "numpy array", lambda m: m.array([1, 2, 3])),
+            ("polars", "polars DataFrame", lambda m: m.DataFrame({"a": [1, 2, 3], "k": [1, 1, 2]}))):
+        try:
+            m = __import__(mod, fromlist=["_"])
+        except ImportError:
+            skip(f"replacement scans: {mod} is not installed, so a {label} is not tried")
+            continue
+        kinds.append(label)
+        dn, dw = _rs_frames(nat, make(m)), _rs_frames(con, make(m))
+        bad = [k for k in dn if dn[k] != dw.get(k)]
+        check(not bad, f"replacement scans: a {label} reads as natively through every entry point "
+                       f"({len(bad)} of {len(dn)} differ: {[(k, str(dw.get(k))[:80]) for k in bad[:2]]})")
+
+    # Python UDFs (create_function needs numpy): one in a lane, swapped under the
+    # set and under a sibling cursor, and one with side effects
+    try:
+        __import__("numpy")
+    except ImportError:
+        skip("Python UDFs: numpy is not installed, so create_function is not tried")
+    else:
+        q = "SELECT k, sum(rs_plus(v)) FROM rs_big GROUP BY k ORDER BY k"
+        sib = con.cursor()
+        wrong = []
+        for step, (fn, fx) in enumerate(((lambda x: x + 1, False), (lambda x: x + 100, False),
+                                         (lambda x: x + 3, True))):
+            for c in (nat, con):
+                if step:
+                    c.remove_function("rs_plus")
+                c.create_function("rs_plus", fn, ["INTEGER"], "INTEGER", side_effects=fx)
+            want_u = nat.execute(q).fetchall()
+            for who, c in (("handle", con), ("handle again", con), ("sibling cursor", sib)):
+                if c.execute(q).fetchall() != want_u:
+                    wrong.append((step, who))
+        check(not wrong, f"Python UDFs: native's rows in a lane, after a swap, on a sibling cursor, "
+                         f"with side effects ({wrong})")
+    con.close()
+    nat.close()
+
+
+def _rs_frames(con, rs_df):
+    """One object, named in FROM through every entry point, from this frame."""
+    r = {}
+    qs = {"execute": "SELECT sum(a) FROM rs_df", "group": "SELECT k, sum(a) FROM rs_df GROUP BY k",
+          "join_big": "SELECT b.k, count(*) FROM rs_big b JOIN rs_df d ON b.k = d.k GROUP BY b.k"}
+    for key, q in qs.items():
+        try:
+            r[key] = _rs_out(con.execute(q))
+        except Exception as e:
+            r[key] = ("err", type(e).__name__, str(e))
+    for name in ("sql", "query", "from_query"):
+        try:
+            r[name] = _rs_out(getattr(con, name)("SELECT sum(a) FROM rs_df"))
+        except Exception as e:
+            r[name] = ("err", type(e).__name__, str(e))
+    cur = con.cursor()
+    for name in ("execute", "sql"):
+        try:
+            r["cursor." + name] = _rs_out(getattr(cur, name)("SELECT sum(a) FROM rs_df"))
+        except Exception as e:
+            r["cursor." + name] = ("err", type(e).__name__, str(e))
+    try:
+        con.execute("CREATE OR REPLACE TABLE rs_into (a BIGINT)")
+        con.executemany("INSERT INTO rs_into SELECT a * ? FROM rs_df", [[1], [10]])
+        r["executemany"] = _rs_out(con.execute("SELECT a FROM rs_into"))
+    except Exception as e:
+        r["executemany"] = ("err", type(e).__name__, str(e))
+    try:
+        r["relation.query"] = _rs_out(con.sql("SELECT 1 AS y").query("z", "SELECT y, sum(a) FROM z, rs_df GROUP BY y"))
+    except Exception as e:
+        r["relation.query"] = ("err", type(e).__name__, str(e))
+    return r
 
 
 def report():
