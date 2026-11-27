@@ -269,6 +269,15 @@ class SetState:
     refused_budget: Optional[int] = None
     refused_room_seq: int = -1
     refused_min_age: float = -1.0     # ... and the anti-thrash window it was taken under
+    # §5.11 of TRANSPARENT_DESIGN: the session settings this set's lanes are
+    # computed under — set only for a set whose upload has DuckDB compute a lane
+    # (a computed lane, a join result uploaded as one set); None for a set of
+    # plain column lanes, a row-count sentinel or a join materialised on the
+    # device, which no setting changes. The upload cursor is brought to exactly
+    # these values — only those that differ are SET — once per upload session of
+    # the set, before its first statement (the worker's cursor runs nothing else
+    # in between).
+    env: Optional[Dict[str, object]] = None
 
     @property
     def session_name(self) -> str:
@@ -380,13 +389,6 @@ class ResidencyManager:
         self._last_activity = time.monotonic()
         self._upload_cursor = None
         self._uploading_tag: Optional[str] = None   # set only while a statement runs on the cursor
-        # §5.11: `SET SESSION` statements the upload cursor runs before its next
-        # upload whenever their version moves — the lane settings the resident
-        # sets are built under, pinned so that a SET GLOBAL from anywhere cannot
-        # change them under a set without the wrapper deciding it did
-        self._env_sql: List[str] = []
-        self._env_version = 0
-        self._cursor_env = -1                       # the version the upload cursor carries
         self._closed = False
         self._thread: Optional[threading.Thread] = None
         # ---- contention (§5.5): how many cores the machine is giving us ----
@@ -460,21 +462,39 @@ class ResidencyManager:
     def note_candidate(self, tag: str, upload_sql: str, fqn: str = "",
                        deps: Optional[List[str]] = None, steps: Optional[List[str]] = None,
                        est_bytes: int = 0, upload_name: str = "", store_key: str = "",
-                       store_lanes: Optional[List[str]] = None, post_sql: Optional[List[str]] = None) -> SetState:
+                       store_lanes: Optional[List[str]] = None, post_sql: Optional[List[str]] = None,
+                       env: Optional[Dict[str, object]] = None) -> SetState:
         """A rewritable shape over a non-resident set was seen. With `steps`
         the set is derived from `deps` (note those first). `est_bytes` is what
-        the set is expected to cost on the device (§5.5, the memory budget)."""
+        the set is expected to cost on the device (§5.5, the memory budget).
+        `env`: the session settings its lanes must be computed under (§5.11)."""
         with self._cv:
             s = self._sets.get(tag)
             if s is None:
                 s = SetState(tag=tag, upload_sql=upload_sql, fqn=fqn,
                              deps=list(deps or []), steps=list(steps or []))
                 self._sets[tag] = s
-            elif fqn and not s.fqn:
+            if env and not s.env:
+                # only a set whose upload has DuckDB compute a lane is noted with an
+                # env, and its tag carries the env's digest: one tag, one env
+                s.env = dict(env)
+            if fqn and not s.fqn:
                 s.fqn = fqn
             if est_bytes:
                 s.est_bytes = int(est_bytes)      # the table may have grown since the last sighting
             if s.state in ("missing", "stale", "failed", "pending"):
+                # The sets it is derived from may be other sets now: a table a
+                # subquery lane reads was replaced (a new oid, so a new sentinel), and
+                # the set's own name — the lane's text over the same table — did not
+                # change. Kept from the first sighting, the old sentinel was never
+                # rebuilt, the guard asserted against the new one, and the statement
+                # fell back on every execution (eager) or never became resident
+                # (background) — measured on main after the connection's own
+                # CREATE OR REPLACE TABLE of that table.
+                if deps is not None:
+                    s.deps = list(deps)
+                if steps is not None:
+                    s.steps = list(steps)
                 # What the next upload must fetch may have changed (lanes evicted or
                 # landed meanwhile), so a sighting's recipe replaces the one the set
                 # holds — including an empty upload statement, which for a store-backed
@@ -1219,13 +1239,24 @@ class ResidencyManager:
                     "refusals": self.refusals, "refusals_held": self.refusals_held,
                     "sets": out}
 
-    def set_session_env(self, statements: List[str], version: int) -> None:
-        """The settings every later upload on the manager's cursor runs under
-        (§5.11). An upload already under way keeps the old ones; the caller
-        invalidates the sets when the values change, so it never lands."""
-        with self._lock:
-            self._env_sql = list(statements)
-            self._env_version = version
+    @staticmethod
+    def apply_env(cur, env: Optional[Dict[str, object]]) -> None:
+        """Bring `cur` to the session settings `env` (§5.11): one read of their
+        values in force there, then a `SET SESSION` for each that differs and
+        nothing for the rest — a connection under `lock_configuration` that is
+        already where it must be is never asked to change anything. Raises if a
+        value cannot be put in force; the set must then not be built there."""
+        if not env:
+            return
+        names = list(env)
+        row = cur.execute("SELECT " + ", ".join(f"system.main.current_setting('{n}')" for n in names)).fetchone()
+        for n, have in zip(names, row):
+            want = env[n]
+            if ("" if have is None else have) == want:
+                continue
+            lit = ("true" if want else "false") if isinstance(want, bool) else \
+                (str(want) if isinstance(want, int) else "'" + str(want).replace("'", "''") + "'")
+            cur.execute(f"SET SESSION {n} = {lit}")
 
     # ---- synchronous upload (residency='eager', and tests) ----
     def upload_now(self, tag: str, run: Callable[[str], None]) -> bool:
@@ -2179,26 +2210,25 @@ class ResidencyManager:
                 if self._upload_cursor is None:
                     try:
                         self._upload_cursor = self._cursor_factory()
-                        self._cursor_env = -1           # a new connection carries no session settings
                     except Exception as e:
                         s.state = "failed"
                         s.error = str(e)[:200]
                         continue
                 cur = self._upload_cursor
-                env = None if self._cursor_env == self._env_version else (list(self._env_sql), self._env_version)
+                env = s.env
             run = lambda q, _c=cur: _c.execute(q).fetchall()      # noqa: E731  (sub-millisecond, no device work)
-            if env is not None:
+            if env:
                 try:
-                    for q in env[0]:
-                        run(q)
-                    self._cursor_env = env[1]
+                    self.apply_env(cur, env)
                 except Exception as e:
-                    # an upload under settings that are not the pinned ones would
-                    # build lanes nobody may read: the set waits instead
+                    # lanes computed under other values than the ones they are
+                    # named after would answer for settings they were not built
+                    # under: the set is refused like any upload that raised
+                    err = f"the upload cursor would not take the session settings the lanes need: {str(e)[:160]}"
                     with self._cv:
                         s.state = "failed"
-                        s.error = f"the upload cursor would not take the session settings: {str(e)[:160]}"
-                        s.resume_at = self._now() + self.rate_s
+                        s.error = err
+                        self._note_refusal_locked(s, err)
                         self._cv.notify_all()
                     continue
             if not self._make_room(run, s):

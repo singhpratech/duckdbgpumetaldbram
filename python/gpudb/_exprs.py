@@ -21,9 +21,12 @@ Where an expression may stand:
 
 What is accepted inside an expression: column references, constants, casts,
 CASE, comparisons, AND / OR / NOT, IS NULL, BETWEEN, IN lists and every
-scalar function call that binds an overload DuckDB lists as CONSISTENT
-(random(), now(), nextval() ... are not; macros, subqueries, windows, lambdas,
-parameters and aggregates are not). The name is checked here; the overload is
+scalar function call that binds an overload DuckDB lists as CONSISTENT and that
+the audited allow-list accepts (`_functions`: random(), now(), nextval(),
+one-argument age(), the session and catalog functions ... are not; user
+macros, functions registered from Python, a name a user macro shadows, casts to
+a type the catalog defines, subqueries, windows, lambdas, parameters and
+aggregates are not). The name is checked here; the overload is
 judged on the bound plan when the lane is described (Connection._check_bound),
 which is also where a time-zone-aware value declines. Everything else raises
 Decline and runs native.
@@ -99,6 +102,26 @@ def _is_const(e) -> bool:
     return e.get("class") == "CAST" and _is_const(e.get("child") or {})
 
 
+def _catalog_type(e) -> bool:
+    """Does the CAST `e` name a type the catalog defines (a CREATE TYPE, which a
+    connection's TEMP catalog can shadow and DDL can redefine) rather than a
+    built-in one? DuckDB 1.5 serializes such a type UNBOUND, with its name; on
+    2.0 the type stays as written (`type_expr`), which only a built-in type
+    name is translated out of (_ast_compat)."""
+    if "type_expr" in e:
+        return True
+
+    def walk(t) -> bool:
+        if isinstance(t, dict):
+            if str(t.get("id") or "").upper() in ("UNBOUND", "USER"):
+                return True
+            return any(walk(v) for v in t.values())
+        if isinstance(t, list):
+            return any(walk(v) for v in t)
+        return False
+    return walk(e.get("cast_type"))
+
+
 def _is_colref(e) -> bool:
     return isinstance(e, dict) and e.get("class") == "COLUMN_REF"
 
@@ -126,7 +149,8 @@ class Lowerer:
                  deserialize: Callable[[str], str], describe: Callable[[int, str], str],
                  function_ok: Callable[[str], bool], identity: Callable[[int], str],
                  resolve_table: Optional[Callable] = None,
-                 sql_qualifier: Optional[str] = None, probe_qualifier: Optional[str] = None):
+                 sql_qualifier: Optional[str] = None, probe_qualifier: Optional[str] = None,
+                 env_of: Optional[Callable[[int, str], str]] = None):
         # how a column of the enclosing statement is written INSIDE a subquery of the generated
         # SQL (a bare name there would re-bind to the subquery's own tables): the alias the
         # upload / the probe gives the outer row. None = names are already qualified.
@@ -136,6 +160,10 @@ class Lowerer:
         self.table_of, self.real_of, self.probe_of = table_of, real_of, probe_of
         self.deserialize, self.describe = deserialize, describe
         self.function_ok, self.identity = function_ok, identity
+        # the lane settings an expression's VALUE depends on, as a digest that is
+        # part of its name (the wrapper's §5.11): a lane computed under other
+        # values of them is another lane
+        self.env_of = env_of or (lambda ti, sql: "")
         self.computed: Dict[str, Computed] = {}
         self._by_tree: List[Tuple[dict, str]] = []
         self._lower = {c.casefold(): c for c in columns}
@@ -197,6 +225,8 @@ class Lowerer:
                 return
             if cls in ("WINDOW", "PARAMETER", "LAMBDA", "POSITIONAL_REFERENCE"):
                 raise Decline("shape", f"{cls} inside a subquery")
+            if cls == "CAST" and _catalog_type(x):
+                raise Decline("shape", "a cast to a type the catalog defines inside a subquery")
             if cls == "FUNCTION":
                 name = (x.get("function_name") or "").lower()
                 if x.get("filter") or ((x.get("order_bys") or {}).get("orders")) or x.get("export_state"):
@@ -238,6 +268,9 @@ class Lowerer:
             return
         if cls == "CONSTANT":
             flags["const"] = True
+        if cls == "CAST" and _catalog_type(e):
+            # §5.11: the upload cursor resolves the type's name in its own catalog
+            raise Decline("shape", "a cast to a type the catalog defines inside an expression")
         if cls == "FUNCTION":
             name = (e.get("function_name") or "").lower()
             if e.get("distinct") or e.get("filter") or ((e.get("order_bys") or {}).get("orders")) or e.get("export_state"):
@@ -295,8 +328,11 @@ class Lowerer:
         ti = tables.pop()
         sql = self._sql(e, lambda c: self.real_of(c).split("\x00"), self.sql_qualifier)
         probe_sql = self._sql(e, lambda c: self.probe_of(c).split("\x00"), self.probe_qualifier)
-        name = "x_" + hashlib.sha1((self.identity(ti) + "\x00" + sql).encode()).hexdigest()[:14]
         native = self.describe(ti, sql).upper()
+        # (after describe: what the lane can follow is read off its bound plan)
+        env = self.env_of(ti, sql)
+        name = "x_" + hashlib.sha1((self.identity(ti) + ("\x00" + env if env else "") + "\x00" + sql)
+                                   .encode()).hexdigest()[:14]
         lane = native
         d = decimal_scale(native)
         if native == "BOOLEAN":

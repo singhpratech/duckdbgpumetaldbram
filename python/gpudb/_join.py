@@ -365,7 +365,8 @@ def _kind_of(typ: str) -> str:
     return "i"
 
 
-def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object]] = None) -> JoinResidency:
+def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object]] = None,
+                   env: str = "") -> JoinResidency:
     """Lane bookkeeping. A lane id is ('key',) | ('val',) | ('null',) |
     ('pred', virtual column) | ('fk', table index, real column). `computed`
     (§4.10): virtual columns that are expressions over one table's columns;
@@ -481,6 +482,8 @@ def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object
                 cols.append(lid[1])
             else:
                 cols.append(lid[2])
+        # (the base set's name is read by the extension and keeps its form; a
+        # computed lane in it carries the lane settings in its own name)
         tag = t.ident.tag(cols) + ":join"
         store_lanes = []
         for nm, lid, e, kd in zip(cols, order, exprs, kinds):
@@ -501,7 +504,10 @@ def plan_residency(low: Lowered, plan: Plan, computed: Optional[Dict[str, object
     # ---- the chain ----
     desc = json.dumps({"tables": [b.tag for b in base],
                        "steps": [(s.parent, s.parent_col, s.child, s.child_col) for s in low.steps],
-                       "final": [list(f) for f in finals]}, sort_keys=True)
+                       "final": [list(f) for f in finals],
+                       # `env`: a digest of the lane settings the set is built under (the
+                       # wrapper's §5.11) — a set built under other values is another set
+                       "env": env}, sort_keys=True)
     digest = hashlib.sha1(desc.encode()).hexdigest()[:16]
     final_tag = tables[low.root].ident.tag(plan.upload_columns) + ":join-" + digest
     cur_name = base[low.root].tag
@@ -809,7 +815,8 @@ def lower_upload(tree_json: str,
                          from_text=from_text, edge_where=edge_where)
 
 
-def plan_upload_residency(low: LoweredUpload, plan: Plan, computed: Dict[str, object]) -> JoinResidency:
+def plan_upload_residency(low: LoweredUpload, plan: Plan, computed: Dict[str, object],
+                          env: str = "") -> JoinResidency:
     """One uploaded set over the join's result + one row-count sentinel per table."""
     tables = low.tables
     # §4.12: a global aggregate has no key column to project
@@ -819,7 +826,7 @@ def plan_upload_residency(low: LoweredUpload, plan: Plan, computed: Dict[str, ob
     src = low.derived(names, computed, with_rowid=True)
     desc = json.dumps({"from": low.from_text, "where": low.edge_where,
                        "lanes": [computed[n].probe_sql if n in computed else low.qualified(n) for n in names],
-                       "tables": [t.ident.fqn for t in tables]}, sort_keys=True)
+                       "tables": [t.ident.fqn for t in tables], "env": env}, sort_keys=True)
     digest = hashlib.sha1(desc.encode()).hexdigest()[:16]
     tag = tables[low.root].ident.tag(plan.upload_columns) + ":joinu-" + digest
     plan.tag = tag

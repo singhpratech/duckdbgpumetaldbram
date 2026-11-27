@@ -3,6 +3,7 @@ every statement passing through classification, name resolution, the
 template cache and the rewrite before DuckDB sees it."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,8 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 
-from . import (_aggs, _ast_compat, _classify, _ctes, _exprs, _flatten, _join, _resolve, _rewrite, _split, _syntax,
-               _thresholds, _views)
+from . import (_aggs, _ast_compat, _classify, _ctes, _exprs, _flatten, _functions, _join, _resolve, _rewrite,
+               _split, _syntax, _thresholds, _views)
 from ._residency import DEVICE_ERROR, MEMORY_ERROR, ResidencyManager
 from ._resolve import _one
 
@@ -102,39 +103,114 @@ REASONS = ("shape", "not_resident", "threshold", "backend", "double", "nulls", "
            # which rows come back, and in what order, is DuckDB's to choose
            # (_rewrite.ties_qualify). Decided per execution, on the data.
            "ties",
-           # 'settings' (§5.11): a setting in force on this connection is one
-           # the device path does not reproduce — it overrides, for itself, a
-           # setting that decides the values a computed lane, a join or a
-           # sentinel holds (the resident sets are built under the database's
-           # value), or it folds the column names (preserve_identifier_case)
+           # 'settings' (§5.11): preserve_identifier_case changes the names
+           # DuckDB gives the statement's outputs ('lowercase' with upper-case
+           # names, 'uppercase' always), which the rewritten statement cannot follow
            "settings")
 
-# §5.11: the DuckDB settings a rewrite decision, its rendering or the values a
-# resident lane holds can depend on, read in ONE round trip before every
-# statement about to run on the device. Several are database-wide (a plain SET
-# on any connection of the database moves them for all: default_collation,
-# default_order, default_null_order, old_implicit_casting — measured on 1.5.6,
-# 2.0.0 and 2.0.1), and every one of them can be moved for every connection
-# by SET GLOBAL; so what the wrapper saw its own cursor do is not enough. A
-# name the running DuckDB does not know is left out of the read (probed once
-# per connection family). search_path and the current database are read
-# with them: they are connection-local, but `con._raw` changes them where the
-# wrapper does not look. TimeZone / Calendar are NOT read: no time-zone-aware
-# value reaches the device (every such key, predicate and expression
-# declines, _check_bound), so neither can move an answer the device gives.
-_SETTINGS_READ = ("default_order", "default_null_order", "default_collation", "search_path",
-                  "integer_division", "ieee_floating_point_ops", "error_on_division_by_zero",
-                  "regex_match_operator_semantics", "old_implicit_casting",
-                  "dialect_compatibility_mode", "legacy_disable_null_type", "preserve_identifier_case")
-# ... and the ones that decide the VALUE of a lane computed on the upload
-# cursor: a computed lane, a join's materialisation and a subquery sentinel are
-# SQL that DuckDB parses and evaluates there (`/` is `//` under
-# integer_division, `~` binds a full or a partial match, a division by zero is
-# NULL, an error or an infinity, a string comparison follows the collation).
-# Plain column lanes are casts of a column and depend on none of them.
-_LANE_SETTINGS = ("default_collation", "integer_division", "ieee_floating_point_ops",
-                  "error_on_division_by_zero", "regex_match_operator_semantics", "old_implicit_casting",
-                  "dialect_compatibility_mode", "legacy_disable_null_type")
+# §5.11: the settings a decision depends on are read, in ONE round trip, before
+# a statement that is about to run on the device, and compared with the values
+# the decision was taken under. Several are database-wide in DuckDB (a plain SET
+# on any connection of the database moves them for all), and every one can be
+# moved for every connection without a session value of its own by SET GLOBAL,
+# so what the wrapper saw its own cursor do proves nothing. Which ones a
+# decision reads depends on the decision (`_decision_settings`):
+#
+#   always                 search_path and the current database — which table a
+#                          name is; connection-local, but `con._raw` moves them
+#   an ORDER BY or a LIMIT default_order, default_null_order
+#   a VARCHAR key, predicate or output       default_collation
+#   a '/' or an avg        integer_division (on 2.0 the parser turns `/` into
+#                          `//`), ieee_floating_point_ops and
+#                          error_on_division_by_zero (what x / 0 is, or raises)
+#   every decision         preserve_identifier_case ('uppercase' renames
+#                          even lower-case outputs: `sum(v)` -> `sum(V)`)
+#   a lane DuckDB computes _LANE_SETTINGS (below)
+#
+# A name the running DuckDB does not know is dropped once per family; the read
+# is qualified (`system.main.`) so a user macro of the same name cannot stand in.
+_ORDER_SETTINGS = ("default_order", "default_null_order")
+_DIVISION_SETTINGS = ("integer_division", "ieee_floating_point_ops", "error_on_division_by_zero")
+# Everything that can change the VALUE of a lane DuckDB computes on the upload
+# cursor (a computed lane — in a single-table set or a key join's base set — a
+# join result uploaded as one set, a subquery lane), or whether computing it raises:
+# list_sort / ordered aggregates / a subquery's ORDER BY follow the default
+# orders, comparisons the collation, `/` and `~` integer_division and
+# regex_match_operator_semantics (parser-level on 2.0, evaluation-level for
+# integer_division on 1.5), x / 0 the division settings, implicit casts
+# old_implicit_casting, a scalar subquery with two rows
+# scalar_subquery_error_on_multiple_rows, a NULL literal's type
+# legacy_disable_null_type, a lambda lambda_syntax (listed by 1.5; 2.0.x
+# accepts it unlisted — no lane holds a lambda, so it is carried for safety), the expression's
+# depth max_expression_depth. They are part of the lane's IDENTITY (its name
+# and the set's tag carry a digest of their values, `_env_token`), and the
+# upload of such a set runs under exactly those values (pinned on the upload
+# cursor, `SetState.env`), so sets built under different values are different
+# sets and cannot be confused. TimeZone / Calendar / disable_timestamptz_casts
+# are not among them: no time-zone-aware value may stand in a lane, key or
+# predicate (_check_bound declines it, measured), so they cannot move one.
+_LANE_SETTINGS = _ORDER_SETTINGS + ("default_collation",) + _DIVISION_SETTINGS + (
+    "regex_match_operator_semantics", "old_implicit_casting", "dialect_compatibility_mode",
+    "legacy_disable_null_type", "scalar_subquery_error_on_multiple_rows", "order_by_non_integer_literal",
+    "lambda_syntax", "max_expression_depth")
+# which lane settings a lane's value can follow, by what its bound plan holds (`_lane_env`)
+_LANE_ALWAYS = ("old_implicit_casting", "dialect_compatibility_mode", "max_expression_depth")
+_LANE_BY_FEATURE = {"sort": _ORDER_SETTINGS, "string": ("default_collation",), "division": _DIVISION_SETTINGS,
+                    "regex": ("regex_match_operator_semantics",), "null": ("legacy_disable_null_type",),
+                    "lambda": ("lambda_syntax",)}
+_DIVISION_FUNCTIONS = frozenset(("/", "//", "%", "divide", "fdiv", "fmod", "mod", "avg"))
+_SETTINGS_READ = _LANE_SETTINGS + ("preserve_identifier_case", "search_path")
+_READ_SETTING_NAMES = frozenset(n.lower() for n in _SETTINGS_READ) | {"null_order", "schema"}
+# The SETs whose value another connection of the database can see: a plain SET
+# of these is database-wide (measured on 1.5.6, 2.0.0, 2.0.1); any GLOBAL
+# one is too. Only those move the family's generation (§5.11).
+_SHARED_SETTINGS = ("default_collation", "default_order", "default_null_order", "null_order",
+                    "old_implicit_casting")
+# §5.11, what a SET through a wrapper connection drops. Settings that change no
+# answer DuckDB gives, no value a resident set holds and nothing a decision is
+# taken on — how many threads and how much memory DuckDB uses, progress bars,
+# profiling, logging, when it checkpoints — drop nothing (a measured verdict is
+# re-timed, since native's speed can move with them). The settings decisions
+# carry (_SETTINGS_READ, their aliases, USE) are checked before every statement
+# that runs on the device, and lanes are named after theirs: a SET of one drops
+# only the decisions whose values moved, and no resident set. Anything else —
+# a variable, a setting not listed here — drops everything, as any statement
+# other than a SELECT does.
+_INERT_SETTINGS = frozenset((
+    "threads", "worker_threads", "external_threads", "async_threads", "pin_threads",
+    "memory_limit", "max_memory", "operator_memory_limit", "max_temp_directory_size", "temp_directory",
+    "enable_progress_bar", "enable_progress_bar_print", "progress_bar_time",
+    "enable_profiling", "profiling_mode", "profiling_output", "profile_output", "profiling_coverage",
+    "custom_profiling_settings", "profiling_renderer_settings", "tracked_metrics", "explain_output",
+    "enable_logging", "logging_level", "logging_mode", "logging_storage", "logging_sink", "log_query_path",
+    "enabled_log_types", "disabled_log_types", "enable_http_logging", "http_logging_output",
+    "checkpoint_threshold", "wal_autocheckpoint", "wal_autocheckpoint_entries",
+    "allocator_background_threads", "allocator_flush_threshold", "allocator_bulk_deallocation_flush_threshold"))
+_INERT_PRAGMAS = frozenset(("enable_progress_bar", "disable_progress_bar", "enable_print_progress_bar",
+                            "disable_print_progress_bar", "enable_profiling", "enable_profile", "disable_profiling",
+                            "disable_profile", "enable_logging", "disable_logging"))
+_SET_RE = re.compile(r'^\s*(?:(?:SET|RESET)\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?|PRAGMA\s+)"?([A-Za-z_][A-Za-z0-9_]*)"?'
+                     r'\s*(?:=|\bTO\b|;|$)', re.IGNORECASE)
+_USE_RE = re.compile(r"^\s*USE\s", re.IGNORECASE)
+_PRAGMA_RE = re.compile(r"^\s*PRAGMA\s+([A-Za-z_][A-Za-z0-9_]*)\s*;?\s*$", re.IGNORECASE)
+_UPPER_RE = re.compile(r"[A-Z]")
+_DEFAULT_EXPRESSION_DEPTH = 1000
+_TEMP_RE = re.compile(r"\btemp(?:orary)?\b", re.IGNORECASE)
+_ORDER_RE = re.compile(r"\b(?:ORDER\s+BY|LIMIT)\b", re.IGNORECASE)
+
+
+def _identifier_case(value: Any) -> str:
+    """preserve_identifier_case as the names it gives: 'preserve', 'lower',
+    'upper', or 'unknown'. Measured on 1.5.6 (a BOOLEAN) and 2.0.0 / 2.0.1 (a
+    VARCHAR that keeps the spelling it was SET with: 'LOWERCASE' and 'Uppercase'
+    are accepted, true reads back 'preserve_case', false 'lowercase')."""
+    if value is True:
+        return "preserve"
+    if value is False:
+        return "lower"
+    v = str(value).strip().lower()
+    return {"true": "preserve", "preserve_case": "preserve", "false": "lower", "lowercase": "lower",
+            "uppercase": "upper"}.get(v, "unknown")
 
 
 class _SettingsMoved(Exception):
@@ -299,6 +375,15 @@ class Decision:
     next_check_at: float = 0.0           # when the next side-cursor probe may run
     probe_sql: str = ""                  # the rewritten statement, for the probe of a declined template
     variants: Dict[Tuple[str, ...], "Decision"] = field(default_factory=dict)
+    # §5.11: the settings this decision depends on, with the values it was taken
+    # under — compared before every statement it puts on the device — and, for a
+    # decision whose lanes DuckDB computes, the lane settings those lanes are built
+    # under (pinned on the upload cursor; their digest is in the lanes' names)
+    settings: Dict[str, Any] = field(default_factory=dict)
+    env: Optional[Dict[str, Any]] = None
+    upper_names: bool = True             # an output name carries upper case (or the names are not known)
+    timing_gen: int = 0                  # the family's _timing_gen its measured verdict was taken under
+    read_ms: float = 0.0                 # what the settings read cost its last rewritten run (§5.11)
 
 
 @dataclass
@@ -437,20 +522,42 @@ class Connection:
         self._mixed_overloads: Dict[str, Dict[Tuple[str, ...], set]] = {}
         # (table fqn, expression sql) -> DuckDB type, or the Decline its bound plan raised
         self._expr_types: Dict[Tuple[str, str], object] = {}
+        # ... and what its bound plan holds that a lane setting can move (§5.11)
+        self._expr_feats: Dict[Tuple[str, str], set] = {}
+        self._decision_lane_names: set = set()
         self._select_template: Optional[dict] = None
-        self._settings: Dict[str, str] = {}
+        # §5.11: the settings in force as last read (None until this connection
+        # first needs them: a cursor costs nothing to make), the names this
+        # DuckDB knows, the family's settings generation (moved on the root by a
+        # SET another connection can see), what this statement has read, and
+        # what reading it cost
+        self._settings: Optional[Dict[str, Any]] = None
         self._settings_key = ""
-        # §5.11: the settings row this connection's caches were filled under,
-        # the read that produces it, and the family's settings generation
-        # (bumped on the root by any cursor that ran a SET, so its siblings
-        # re-read before their next statement without a round trip of their own)
-        self._settings_row: tuple = ()
-        self._settings_sql = ""
         self._settings_names: Tuple[str, ...] = ()
+        self._settings_sqls: Dict[Tuple[str, ...], str] = {}
         self._settings_gen = 0
         self._settings_seen = 0
-        self._stmt_settings: Optional[tuple] = None   # this statement's read, taken at most once
-        self._settings_ms = 0.0                        # ... and what it cost
+        # §5.11: the family's catalog generation, moved by every statement that can
+        # change what a name means (DDL, ATTACH, LOAD, a transaction's end,
+        # register / create_function, a foreign write to the file): a connection
+        # that sees it moved forgets what it decided and read from the catalog
+        self._catalog_gen = 0
+        self._catalog_seen = 0
+        self._udf_names: set = set()     # (root) names registered through create_function
+        # (root) the family's decisions, by template: a fresh cursor adopts one
+        # where the settings it depends on read the same on the cursor, measured
+        # verdict and all, instead of deciding (and measuring) it again (§5.11)
+        self._shared: Dict[Tuple[str, str], "Decision"] = {}
+        self._shared_flat: Dict[str, Tuple[str, Optional[Dict[str, str]]]] = {}   # (root) text -> (folded, views)
+        # this connection made a TEMP object (or registered one): what its names
+        # mean is its own, so it neither adopts nor publishes decisions
+        self._private = False
+        self._catalog_after = False
+        self._timing_gen = 0             # (root) moved by a SET of threads / memory: verdicts are re-timed
+        self._stmt_vals: Dict[str, Any] = {}
+        self._settings_ms = 0.0
+        self._last_plannable = False
+        self._bump_after = False
         self._backend = ""
         self._backend_note = ""          # why there is no backend, when there is none
         self._has_rewrite_scalar = False
@@ -462,13 +569,8 @@ class Connection:
         if _parent is None:
             self._manager = ResidencyManager(lambda: self._raw.cursor(), mode=residency,
                                              idle_ms=idle_ms, log=self._log)
-            self._settings_names, self._settings_sql = self._settings_query()
+            self._settings_names = self._known_settings()
             self._refresh_settings()
-            # §5.11: the lane settings the resident sets are built under — the
-            # database's at connect — pinned on the upload cursor
-            self._lane_env: Dict[str, Any] = self._lane_values(self._settings)
-            self._lane_env_version = 1
-            self._manager.set_session_env(self._lane_env_sql(self._lane_env), self._lane_env_version)
             self._probe_extension()
             self._read_only = bool(read_only)
             self._watch_files = self._watched_files()
@@ -479,16 +581,28 @@ class Connection:
             self._manager.memory_budget = budget or None       # 0 = no cap
         else:
             self._manager = _parent._manager
-            self._settings_names, self._settings_sql = _parent._settings_names, _parent._settings_sql
-            # A cursor is a connection of its own: a setting the parent set
-            # for its session only is not this cursor's, and a database-wide
-            # one may have moved since the parent last looked. So it reads.
-            self._refresh_settings()
+            # A cursor is a connection of its own: a setting the parent set for
+            # its session only is not the cursor's, so nothing is copied — the
+            # cursor reads its own settings when a statement first needs them.
+            self._settings_names = _parent._settings_names
+            self._settings_sqls = _parent._settings_sqls
             self._settings_seen = self._root()._settings_gen
-            self._backend = _parent._backend
-            self._backend_note = getattr(_parent, "_backend_note", "")
-            self._has_rewrite_scalar = _parent._has_rewrite_scalar
-            self._has_avg_decimal = _parent._has_avg_decimal
+            self._catalog_seen = self._root()._catalog_gen
+            # what costs a fresh cursor a catalog read before its first statement
+            # and depends on nothing a connection holds of its own: which tables
+            # are above the floor (a filter — a name too many costs a parse, one too
+            # few the device), and DuckDB's split of a text
+            if _parent._catalog_seen == _parent._root()._catalog_gen and _parent._big_tables is not None:
+                self._big_tables = _parent._big_tables
+                self._big_tables_rx = getattr(_parent, "_big_tables_rx", None)
+            self._split_cache = _parent._split_cache
+            # What the extension can do is the database's, not the connection's: a
+            # cursor has every capability its parent probed (without them a cursor
+            # declined every WHERE, min / max / avg, computed lane and join as
+            # "needs the exact path")
+            for name in self._CAPABILITIES:
+                if hasattr(_parent, name):
+                    setattr(self, name, getattr(_parent, name))
 
     # ---- settings ----
     @property
@@ -601,48 +715,65 @@ class Connection:
         return [dict(zip(names, r), on_gpu=None) for r in rows]
 
     # ---- settings in force (§5.11) ----
-    def _settings_query(self) -> Tuple[Tuple[str, ...], str]:
-        """The names of _SETTINGS_READ this DuckDB knows, and the one SELECT
-        that reads them with the current database. A name is probed by
-        reading it: DuckDB 2.0.1 accepts settings duckdb_settings() does not
-        list (error_on_division_by_zero, regex_match_operator_semantics)."""
+    def _known_settings(self) -> Tuple[str, ...]:
+        """The names of _SETTINGS_READ this DuckDB knows. Probed by reading:
+        DuckDB 2.0.x accepts settings its duckdb_settings() does not list
+        (error_on_division_by_zero, regex_match_operator_semantics,
+        old_implicit_casting)."""
         names = []
         for n in _SETTINGS_READ:
             try:
-                self._raw.execute(f"SELECT current_setting('{n}')").fetchall()
+                self._raw.execute(f"SELECT system.main.current_setting('{n}')").fetchall()
                 names.append(n)
             except duckdb.Error:
                 pass
-        sql = "SELECT " + ", ".join(f"current_setting('{n}')" for n in names) + ", current_database()"
-        return tuple(names), sql
+        return tuple(names)
 
-    def _read_settings(self) -> tuple:
-        return tuple(_one(self._raw.execute(self._settings_sql)))
+    def _read(self, names) -> Dict[str, Any]:
+        """The values of `names` ('database' is the current database) in force
+        on this connection now, in one round trip for whatever this statement
+        has not read yet; what it costs is charged to the statement."""
+        want = tuple(n for n in names if n not in self._stmt_vals)
+        if want:
+            sql = self._settings_sqls.get(want)
+            if sql is None:
+                sql = "SELECT " + ", ".join(
+                    "system.main.current_database()" if n == "database"
+                    else f"system.main.current_setting('{n}')" for n in want)
+                self._settings_sqls[want] = sql
+            t0 = time.perf_counter()
+            row = _one(self._raw.execute(sql))
+            self._settings_ms += (time.perf_counter() - t0) * 1000.0
+            for n, v in zip(want, row):
+                self._stmt_vals[n] = "" if v is None else v
+        return {n: self._stmt_vals[n] for n in names}
 
-    def _refresh_settings(self, row: Optional[tuple] = None) -> None:
-        if row is None:
-            row = self._read_settings()
-        s = {n: ("" if v is None else v) for n, v in zip(self._settings_names, row)}
-        s["database"] = row[len(self._settings_names)]
+    def _refresh_settings(self) -> bool:
+        """Read every setting this client depends on. True when something
+        moved since the last read (then the plans go: a prepared plan keeps
+        what was bound under the old values)."""
+        s = self._read(self._settings_names + ("database",))
+        moved = s != self._settings
         self._settings = s
-        self._settings_row = tuple(row)
         self._settings_key = "|".join(str(v) for v in s.values())
-        # a prepared plan keeps the ORDER BY direction it was bound under
-        self._drop_plans()
-        self._cache.clear()
+        if moved:
+            self._drop_plans()
+        return moved
 
-    @staticmethod
-    def _lane_values(settings: Dict[str, Any]) -> Dict[str, Any]:
-        return {n: settings[n] for n in _LANE_SETTINGS if n in settings}
-
-    @staticmethod
-    def _lane_env_sql(env: Dict[str, Any]) -> List[str]:
-        """`SET SESSION` statements that put `env` in force on a connection."""
-        out = []
-        for n, v in env.items():
-            lit = ("true" if v else "false") if isinstance(v, bool) else "'" + str(v).replace("'", "''") + "'"
-            out.append(f"SET SESSION {n} = {lit}")
-        return out
+    def _ensure_settings(self) -> None:
+        root = self._root()
+        if self._settings is None and self._parent is not None and self._parent._settings is not None:
+            # a new cursor starts from its parent's values as a HINT: nothing is
+            # decided on them unchecked (`_decide_now` reads what each decision
+            # depends on, `_check_settings` before every statement on the device)
+            self._settings = dict(self._parent._settings)
+            self._settings_key = self._parent._settings_key
+            self._settings_seen = root._settings_gen
+            return
+        if self._settings is None or self._settings_seen != root._settings_gen:
+            self._settings_seen = self._root()._settings_gen
+            if self._refresh_settings():
+                self._prune_decisions()
 
     def _root(self) -> "Connection":
         c = self
@@ -650,107 +781,240 @@ class Connection:
             c = c._parent
         return c
 
-    def _settings_moved(self) -> None:
-        """A cursor of this family ran a SET (and bumped the root's
-        generation in `_after`): what this cursor decided under the old values
-        goes before its next statement. Costs nothing when nothing moved; the
-        read it takes then is the only one. A SET the family never saw is
-        `_check_settings`'s to find."""
-        root = self._root()
-        if self._settings_seen == root._settings_gen:
-            return
-        self._settings_seen = root._settings_gen
-        self._drop_local_caches()
-        try:
-            self._refresh_settings()
-            self._stmt_settings = self._settings_row     # this statement's read is the one just taken
-        except Exception:
-            pass
-
-    def _adopt_settings(self, row: tuple) -> None:
-        """The settings in force are `row`, and the caches were filled under
-        something else: everything this cursor decided goes, and the family
-        hears that a setting moved."""
-        self._drop_local_caches()
-        self._refresh_settings(row)
+    def _bump_generation(self) -> None:
         root = self._root()
         root._settings_gen += 1
         self._settings_seen = root._settings_gen
 
     @staticmethod
-    def _lane_sensitive(d: "Decision") -> bool:
-        """Does the decision read a lane whose VALUES the upload cursor's
-        settings decide (`_LANE_SETTINGS`)? A computed lane (`x_...`), a
-        key join's materialisation or a subquery sentinel. A plain column lane
-        is a cast of the column and is the same under every setting."""
-        if d.join is not None or d.sentinels:
+    def _family_visible(text: str) -> bool:
+        """Can this SET / PRAGMA / LOAD move a setting another connection of the
+        database reads? A GLOBAL one, a LOAD, or a plain SET / RESET / PRAGMA of a
+        database-wide setting; a SET SESSION, a USE, a search_path or a variable
+        cannot. A miss here costs speed only: every statement that runs on the
+        device reads the settings its decision depends on anyway."""
+        t = (text or "").lower()
+        if re.search(r"\bglobal\b", t) or t.lstrip().startswith("load"):
             return True
-        lanes = d.tag.split(":")[6] if d.tag.count(":") >= 6 else ""
-        if any(p.startswith("x_") for p in re.split(r"[,#]", lanes)):
+        if re.search(r"\bsession\b", t):
+            return False
+        return any(re.search(r"\b" + n + r"\b", t) for n in _SHARED_SETTINGS)
+
+    @staticmethod
+    def _set_kind(s) -> Optional[str]:
+        """What a SET / RESET / USE / PRAGMA statement can change (§5.11):
+        'inert' — no answer, no resident value and no decision (threads, memory,
+        progress, profiling, logging: `_INERT_SETTINGS`); 'read' — one of the
+        settings decisions carry and check before every statement they put on the
+        device, or a USE; 'zone' — TimeZone / Calendar, which no lane may depend on
+        (a time-zone-aware value declines) but a decision's DuckDB-evaluated part
+        can; None — anything else (a variable, an unlisted setting, a PRAGMA that
+        is a statement), which drops everything as any other statement does."""
+        text = s.query or ""
+        if s.type == "PRAGMA":
+            m = _PRAGMA_RE.match(text)
+            return "inert" if m and m.group(1).lower() in _INERT_PRAGMAS else None
+        if _USE_RE.match(text):
+            return "read"
+        m = _SET_RE.match(text)
+        if not m:
+            return None
+        name = m.group(1).lower()
+        if name in _INERT_SETTINGS:
+            return "inert"
+        if name in _READ_SETTING_NAMES:
+            return "read"
+        if name in ("timezone", "calendar"):
+            return "zone"
+        return None
+
+    def _on_set(self, kind: str, text: str) -> None:
+        if kind == "inert":
+            # native's speed may move with threads / memory: every measured verdict
+            # of the family is re-measured at its next execution (§9.1), and
+            # nothing else is dropped
+            self._root()._timing_gen += 1
+            return
+        if kind == "zone":
+            # no resident value depends on the zone; what this connection decided
+            # and prepared goes, and a GLOBAL one reaches every sibling's
+            self._drop_local_caches()
+            if re.search(r"\bglobal\b", text, re.IGNORECASE):
+                self._bump_catalog()
+            return
+        # 'read': re-read when it has RUN, drop what the new values change; a SET
+        # other connections see moves the family's generation (each sibling
+        # re-reads before its next decision)
+        self._refresh_after = True
+        self._bump_after = self._bump_after or self._family_visible(text)
+
+    def _prune_decisions(self) -> None:
+        """The settings in force moved: what was decided under values that are
+        no longer in force goes — and nothing else. A decision whose own
+        settings still read the same keeps its measured verdict (§9.1). The
+        caches keyed on the whole settings row (nested statements, folds,
+        bound expression types) are rebuilt."""
+        cur = self._settings or {}
+        def stale(d) -> bool:
+            # a decline that was not measured (a shape that did not bind, a
+            # collation, an identifier case) may not hold under the new values: it
+            # is decided again at its next sighting, which costs one parse
+            return any(cur.get(n, object()) != v for n, v in d.settings.items()) or \
+                (not d.rewritten and not d.measured_declined)
+        for k in [k for k, d in self._cache.items()
+                  if stale(d) or any(stale(v) for v in d.variants.values())]:
+            del self._cache[k]
+        self._nested_cache.clear()
+        self._flat_cache.clear()
+        self._flat_views.clear()
+        self._expr_types.clear()
+        self._expr_feats.clear()
+        self._drop_plans()
+        (self._parent or self)._ties_ok.clear()
+
+    def _env_token(self, names=_LANE_SETTINGS) -> str:
+        """A digest of the lane settings in force (§5.11): part of the name of
+        every lane DuckDB computes and of the tag of a join result uploaded as one
+        set, so a lane built under other values is another lane."""
+        s = self._settings or {}
+        text = "|".join(f"{n}={s[n]!r}" for n in names if n in s)
+        return "e" + hashlib.sha1(text.encode()).hexdigest()[:10]
+
+    def _lane_env(self, src: str, sql: str) -> str:
+        """The digest a computed lane over `sql` (from `src`) carries: the lane
+        settings its value can follow, judged on its bound plan (`_check_bound`):
+        `old_implicit_casting`, `dialect_compatibility_mode` and
+        `max_expression_depth` always; the default orders where something in it
+        sorts (`list_sort`, the grade_up and reverse-sort forms, a
+        `list_aggregate`); the collation where any value in it is a string; the
+        division settings where it divides or takes a remainder; the regex
+        semantics where it matches one; the NULL type where it holds a NULL
+        literal; the lambda syntax where it holds a lambda; every one of them
+        where it holds a subquery. A database-wide `SET default_order` therefore
+        renames — and rebuilds — no lane that does not sort, and the statement
+        reads only these values before it runs. The names are collected for the
+        decision being taken (`_decision_lane_names`)."""
+        names = self._lane_names(self._expr_feats.get((src, sql)), sql)
+        self._decision_lane_names |= names
+        return self._env_token(tuple(n for n in _LANE_SETTINGS if n in names))
+
+    @staticmethod
+    def _lane_names(feats: Optional[set], text: str) -> set:
+        if feats is None:
+            return set(_LANE_SETTINGS)          # not judged: every one
+        names = set(_LANE_ALWAYS)
+        for f in feats:
+            names.update(_LANE_BY_FEATURE.get(f, ()))
+        # a subquery (planned as a join, so its text says it) is a value or an
+        # error by scalar_subquery_error_on_multiple_rows; what it computes is in
+        # the plan walked above, so its features are already counted
+        if "subquery" in feats or re.search(r"\bselect\b", text, re.IGNORECASE):
+            names.update(("scalar_subquery_error_on_multiple_rows", "order_by_non_integer_literal"))
+        return names
+
+    @staticmethod
+    def _tag_computes(tag: str) -> bool:
+        """Does the set named `tag` hold a lane DuckDB computes: a computed lane
+        (`x_...`, a subquery lane among them) in its column list, or a join
+        result uploaded as one set (`:joinu-`)?"""
+        if ":joinu-" in (tag or ""):
+            return True
+        lanes = tag.split(":")[6] if tag.count(":") >= 6 else ""
+        return any(p.startswith("x_") for p in re.split(r"[,#]", lanes))
+
+    @classmethod
+    def _computes_lanes(cls, tag: str, kw: Dict[str, Any]) -> bool:
+        return cls._tag_computes(tag) or any(str(l).startswith("x_") for l in (kw.get("store_lanes") or []))
+
+    @classmethod
+    def _lane_sensitive(cls, d: "Decision") -> bool:
+        """Does the decision read a lane whose values DuckDB computes — a
+        computed lane (`x_...`) in its own set or a join's base set, a join
+        result uploaded as one set, a subquery lane (which comes with a
+        sentinel)? A plain column lane is a cast of the column and is the same
+        under every setting, and a key join over plain base sets is
+        materialised inside the extension from them: no setting reaches
+        either."""
+        if d.sentinels or cls._tag_computes(d.tag):
+            return True
+        if d.join is not None and any(b.sentinel or cls._tag_computes(b.tag) or
+                                      any(str(l[0]).startswith("x_") for l in (b.store_lanes or []))
+                                      for b in d.join.base):
             return True
         return any(str(l[0]).startswith("x_") for l in (d.store_all or []))
 
+    def _decision_settings(self, d: "Decision", sql: str) -> None:
+        """Record, on a decision just taken, the settings it depends on and the
+        values it was taken under (the table atop this module), and the lane
+        environment its uploads must run under."""
+        names = {"search_path", "database"}
+        sensitive = self._lane_sensitive(d)
+        plan = d.plan
+        text = sql + (d.scalar_sql or "")
+        if sensitive:
+            # the lane settings the decision's lanes can follow (`_lane_env`); a
+            # join result uploaded as one set, or a lane not judged here, all of them
+            lane = set(self._decision_lane_names) or set(_LANE_SETTINGS)
+            names.update(lane)
+            d.env = {n: self._settings[n] for n in _LANE_SETTINGS if n in lane and n in self._settings}
+        if _ORDER_RE.search(text):
+            names.update(_ORDER_SETTINGS)
+        strings = plan is None or plan.dict_key or \
+            any(t in _rewrite._STRING_TYPES for t in (plan.pred_types or {}).values()) or \
+            any("CHAR" in str(o.native_type).upper() or "STRING" in str(o.native_type).upper()
+                for o in (plan.outputs or []))
+        if strings:
+            names.add("default_collation")
+        if "/" in text or re.search(r"\bavg\s*\(", text, re.IGNORECASE):
+            names.update(_DIVISION_SETTINGS)
+        # every answer's names can depend on preserve_identifier_case: 'uppercase'
+        # (DuckDB 2.0) folds lower-case aliases and arguments too, so it is read
+        # for every decision, not only for one with upper-case names
+        names.add("preserve_identifier_case")
+        # ... and max_expression_depth: whether the user's statement binds at all
+        # (1.5.6 refuses `SELECT k, sum(v) … GROUP BY k` under 8, measured; the
+        # rewritten statement would still answer)
+        names.add("max_expression_depth")
+        d.upper_names = plan is None or any(_UPPER_RE.search(o.name or "") for o in (plan.outputs or []))
+        d.settings = {n: self._settings[n] for n in names if n in self._settings}
+
     def _check_settings(self, d: "Decision") -> Optional[str]:
-        """§5.11: before a statement runs on the device, the settings in force
-        on THIS connection, now, must be the ones its decision was taken
-        under — and, for a decision that reads a lane computed on the upload
-        cursor, the ones the resident sets were built under.
-
-        One round trip per statement (taken at most once, nested statements
-        share it), paid only by a statement whose decision says "rewrite":
-        a statement that goes to DuckDB never reaches here.
-
-        Raises _SettingsMoved when the row differs from the caches' (the
-        statement is decided again). Returns None to go on, or a decline
-        reason."""
-        row = self._stmt_settings
-        if row is None:
-            t0 = time.perf_counter()
-            row = self._stmt_settings = self._read_settings()
-            self._settings_ms = (time.perf_counter() - t0) * 1000.0
-        if row != self._settings_row:
+        """§5.11: before a statement runs on the device, the settings its
+        decision depends on, read on THIS connection now, must be the values it
+        was taken under. One round trip, at most once per statement (nested
+        statements share it), and only for a statement about to run on the
+        device. Raises _SettingsMoved when one moved (the statement is decided
+        again); returns None to go on, or a decline reason."""
+        now = self._read(tuple(d.settings))
+        if now != d.settings:
             raise _SettingsMoved()
-        pic = self._settings.get("preserve_identifier_case", True)
-        if pic not in (True, "true", "preserve_case"):
-            # the rewritten statement names its columns with unquoted aliases,
-            # which this setting folds to lower case: `"Kk"` would come back
-            # as `kk` (measured on 1.5.6 and 2.0.1)
-            self._last.detail = (f"preserve_identifier_case = {pic!r} folds the column names the "
-                                 f"rewritten statement gives its outputs, so DuckDB answers it")
-            return "settings"
-        if not self._lane_sensitive(d):
-            return None
-        root = self._root()
-        mine = self._lane_values(self._settings)
-        if mine == root._lane_env:
-            return None
-        # The sets were built under root._lane_env, and this connection is under
-        # something else. Either the database's value moved (a SET GLOBAL, a
-        # database-wide setting set anywhere): the sets are wrong for everyone
-        # and are rebuilt under the new value — or this connection overrides
-        # it for its own session: the sets stay, and this statement is DuckDB's.
-        cur = self._raw.cursor()
+        depth = d.settings.get("max_expression_depth", _DEFAULT_EXPRESSION_DEPTH)
         try:
-            names = [n for n in self._settings_names if n in _LANE_SETTINGS]
-            vals = _one(cur.execute("SELECT " + ", ".join(f"current_setting('{n}')" for n in names)))
-        finally:
-            cur.close()
-        db = {n: ("" if v is None else v) for n, v in zip(names, vals)}
-        if db != root._lane_env:
-            moved = sorted(n for n in db if db[n] != root._lane_env.get(n))
-            self._log(f"settings: {', '.join(moved)} moved for the database — resident sets dropped and rebuilt")
-            root._lane_env = db
-            root._lane_env_version += 1
-            self._manager.set_session_env(self._lane_env_sql(db), root._lane_env_version)
-            self._invalidate_sets()
-        if mine != db:
-            diff = sorted(n for n in mine if mine[n] != db.get(n))
-            self._last.detail = (
-                "this connection sets " + ", ".join(f"{n} = {mine[n]!r}" for n in diff)
-                + " for itself, which decides the values a resident lane holds, and the resident "
-                  "sets are built under the database's " + ", ".join(f"{db.get(n)!r}" for n in diff))
+            shallow = int(depth) < _DEFAULT_EXPRESSION_DEPTH
+        except (TypeError, ValueError):
+            shallow = True
+        if shallow:
+            # below DuckDB's default, the user's own statement may not bind; the
+            # wrapper cannot tell where the binder's count ends, so DuckDB answers
+            self._last.detail = (f"max_expression_depth = {depth} is below the default {_DEFAULT_EXPRESSION_DEPTH}: "
+                                 f"whether the statement binds is DuckDB's to say, so DuckDB answers it")
             return "settings"
-        return None
+        pic = d.settings.get("preserve_identifier_case", True)
+        mode = _identifier_case(pic)
+        if mode == "preserve":
+            return None
+        if mode == "lower" and not d.upper_names:
+            # names without upper case come out the same under lower-case folding
+            # (measured on 1.5.6, 2.0.0, 2.0.1: `k`, `sum(v)`, `AS total`, `count_star()`)
+            return None
+        # 'lowercase' (or false) folds the rewritten statement's unquoted aliases:
+        # `"Kk"` would come back `kk`. 'uppercase' (2.0) folds unquoted aliases and
+        # function arguments up — DuckDB names `sum(v)` `sum(V)` and `AS m` `M` —
+        # which the rewritten statement's names cannot follow. Any other value is
+        # one this client has not measured.
+        self._last.detail = (f"preserve_identifier_case = {pic!r} changes the column names DuckDB gives "
+                             f"this statement, which the rewritten statement cannot reproduce, so DuckDB answers it")
+        return "settings"
 
     def _probe_extension(self) -> None:
         try:
@@ -830,6 +1094,11 @@ class Connection:
             return []              # no catalogue to read: leave the decision to the probe
         return [f for f in REQUIRED_FUNCTIONS if f not in have]
 
+    # what _probe_extension (and the constructor) learn about the extension and
+    # the database, which every cursor of the family shares
+    _CAPABILITIES = ("_backend", "_backend_note", "_has_rewrite_scalar", "_has_avg_decimal", "_exact", "_join",
+                     "_store", "_global", "_narrow", "_avg_float_bits", "_device_bytes", "_read_only")
+
     # ---- duckdb surface ----
     def cursor(self) -> "Connection":
         c = Connection(self._raw.cursor(), transparent=self._transparent,
@@ -870,12 +1139,32 @@ class Connection:
         return self._raw.rollback()
 
     def register(self, name, obj):
+        self._private = True                       # a registered object is this connection's temp view
         self._invalidate_all("register")
         return self._raw.register(name, obj)
 
     def unregister(self, name):
         self._invalidate_all("unregister")
         return self._raw.unregister(name)
+
+    def create_function(self, name, *a, **kw):
+        """DuckDB's create_function. A function registered here is listed as a
+        CONSISTENT built-in, so its name is remembered: it never stands in a lane
+        (its body is Python the upload cursor would run once, for every later
+        statement), and the family re-reads the catalog (§5.11)."""
+        self._raw.create_function(name, *a, **kw)
+        self._root()._udf_names.add(str(name).lower())
+        self._bump_catalog()
+        return self
+
+    def remove_function(self, name):
+        self._raw.remove_function(name)
+        self._bump_catalog()
+        return self
+
+    def load_extension(self, *a, **kw):
+        self._invalidate_all("LOAD")
+        return self._raw.load_extension(*a, **kw)
 
     def append(self, table, df, **kw):
         self._invalidate_all("append")
@@ -906,6 +1195,11 @@ class Connection:
         if d is None or not getattr(self, "_thresholds", True) or self._last.fallback:
             return
         now = time.monotonic()
+        gen = self._root()._timing_gen
+        if d.timing_gen != gen:
+            # a SET of threads / memory since the verdict (§5.11): re-time it now
+            d.timing_gen = gen
+            d.next_check_at = 0.0
         if not self._last.rewritten:
             # 'memory' belongs here with the other two: the budget refused the
             # set, so this run IS the template's native time — and it is what
@@ -915,6 +1209,10 @@ class Connection:
             if d.measured_declined and now >= d.next_check_at and d.probe_sql and isinstance(query, str):
                 d.next_check_at = now + _REMEASURE_S
                 probe = self._probe_ms(d.probe_sql, None)
+                if probe is not None:
+                    # the side cursor runs the statement alone: the settings read
+                    # the user's run pays before it (§5.11) is added back
+                    probe += d.read_ms
                 if probe is not None and probe < ms:
                     self._log(f"threshold: measured {probe:.2f} ms rewritten vs {ms:.2f} ms native — "
                               f"template rewritten again")
@@ -925,6 +1223,7 @@ class Connection:
             return
         d.rewritten_ms.append(ms)
         del d.rewritten_ms[:-5]
+        d.read_ms = self._settings_ms
         if not d.probe_sql:
             d.probe_sql = self._last.sql or ""
         if not d.timing_checked:
@@ -1161,7 +1460,7 @@ class Connection:
                 # EXECUTE; an EXPLAIN (whose sql carries its prefix) and
                 # everything native run as text. The run that PREPAREs pays for
                 # it inside the timed region, so the measured rule 1 sees it.
-                run = self._planned(sql) if (self._last.rewritten and not parameters
+                run = self._planned(sql) if (self._last.rewritten and not parameters and self._last_plannable
                                              and sql == self._last.sql) else sql
                 self._raw.execute(run, parameters)
                 _ms = (time.perf_counter() - t0) * 1000.0
@@ -1556,16 +1855,26 @@ class Connection:
         if self._refresh_after:
             self._refresh_after = False
             try:
-                self._refresh_settings()
+                self._stmt_vals = {}             # what this statement read is from before it ran
+                if self._refresh_settings():
+                    # what was decided under values no longer in force goes (§5.11)
+                    self._prune_decisions()
                 if not self._parent:
                     self._watch_files = self._watched_files()
             except Exception:
                 pass
-            # §5.11: several settings are database-wide, so a SET here can move
-            # a sibling's too; each re-reads before its next statement
-            root = self._root()
-            root._settings_gen += 1
-            self._settings_seen = root._settings_gen
+            # §5.11: a SET another connection can see (a database-wide setting,
+            # anything GLOBAL) moves the family's generation: each sibling re-reads
+            # when its next statement reaches a decision, and drops only what the
+            # new values change
+            if self._bump_after:
+                self._bump_after = False
+                self._bump_generation()
+        if self._catalog_after:
+            # ... and once more when the statement has RUN: a sibling deciding
+            # between the first bump and the DDL itself read the old catalog
+            self._catalog_after = False
+            self._bump_catalog()
         if self._resnap_after:
             self._resnap_after = False
             root = self._parent or self
@@ -1648,7 +1957,19 @@ class Connection:
             # depends on what the store holds now, which the next sighting works out.
             self._manager.requeue(tag)
 
+    # statements that change data but never what a name means: everything else a
+    # wrapper connection runs (DDL, ATTACH, LOAD, PRAGMA, an unclassified SET, a
+    # transaction's end, register, a foreign write) moves the catalog generation
+    _CATALOG_NEUTRAL = ("INSERT", "UPDATE", "DELETE", "COPY", "ANALYZE", "VACUUM", "append", "BEGIN")
+
     def _invalidate_all(self, why: str) -> None:
+        # a decision reads the data too (selectivity, uniqueness, statistics): what
+        # the writer decides again, a fresh cursor must not adopt the old form of
+        self._root()._shared.clear()
+        self._root()._shared_flat.clear()
+        if why not in self._CATALOG_NEUTRAL:
+            self._bump_catalog()
+            self._catalog_after = True
         self._resnap_after = True                 # the file changes when THIS write commits: not foreign
         if why in ("ATTACH", "DETACH"):
             self._refresh_after = True
@@ -1674,22 +1995,33 @@ class Connection:
         self._flat_cache.clear()
         self._unique_cache.clear()
         self._expr_types.clear()
+        self._expr_feats.clear()
         self._big_tables = None
         self._view_catalog = None
         self._flat_views.clear()
         (self._parent or self)._ties_ok.clear()   # §4.24: verdicts on rendered texts that are re-rendered
+        # §5.11: what a function name means here (a TEMP macro, a registered
+        # function) is read again before the next lane is judged
+        self._function_stability = None
+        self._mixed_overloads = {}
 
-    def _invalidate_sets(self) -> None:
-        """Every resident set of the database goes (they were built under lane
-        settings that are no longer the database's, §5.11). Not a write: the
-        file snapshot is not re-taken."""
-        self._manager.invalidate(None)
-        self._drop_plans()
-        (self._parent or self)._ties_ok.clear()
-        try:
-            self._raw.execute("SELECT gpu_invalidate('gpudb:v1')").fetchall()
-        except Exception:
-            pass
+    def _bump_catalog(self) -> None:
+        """Something may have changed what a name means — a function, a macro,
+        a table, a type — for this connection or for every connection of the
+        database: every member of the family forgets what it decided and read
+        from the catalog before its next decision (`_ensure_catalog`)."""
+        root = self._root()
+        root._shared.clear()
+        root._shared_flat.clear()
+        root._catalog_gen += 1
+        self._catalog_seen = root._catalog_gen
+        self._drop_local_caches()
+
+    def _ensure_catalog(self) -> None:
+        root = self._root()
+        if self._catalog_seen != root._catalog_gen:
+            self._catalog_seen = root._catalog_gen
+            self._drop_local_caches()
 
     def _refresh_big_tables(self) -> set:
         """Tables whose estimated size is at or above the floor: only a
@@ -1807,23 +2139,22 @@ class Connection:
         `last_rewrite()` describing the decision — including its `detail`,
         which the body fills in where it knows better and `_detail()`
         composes from the decision otherwise."""
-        self._stmt_settings = None
+        self._stmt_vals = {}
         self._settings_ms = 0.0
-        self._settings_moved()
         try:
-            out = self._route_body(query, parameters)
+            out = self._route_guarded(query, parameters)
         except _SettingsMoved:
-            # §5.11: a setting moved where the family did not see it (another
-            # connection, SET GLOBAL, RESET, `con._raw`): the statement is decided
-            # again, from nothing, under the settings this read found
-            self._log("settings: the settings in force moved behind the wrapper — decided again")
-            self._adopt_settings(self._stmt_settings)
-            try:
-                out = self._route_body(query, parameters)
-            except _SettingsMoved:            # moved again within one statement: DuckDB's
-                self._last = LastRewrite(statement=query if isinstance(query, str) else "",
-                                         reason="settings")
-                out = query
+            # §5.11: a setting this statement's decision depends on moved where the
+            # family did not see it (another connection, SET GLOBAL, RESET,
+            # `con._raw`): what was decided under the old values goes, and the
+            # statement is decided again under the values this read found. The
+            # second pass reads nothing new for the names already read, so it
+            # cannot find them moved again.
+            self._log("settings: a setting moved behind the wrapper — the statement is decided again")
+            self._refresh_settings()
+            self._prune_decisions()
+            self._bump_generation()
+            out = self._route_guarded(query, parameters)
         if not self._last.detail:
             try:
                 self._last.detail = self._detail()
@@ -1854,7 +2185,7 @@ class Connection:
         "collation": "a collation other than binary is in force",
         "error": "the rewrite raised while deciding",
         "ties": "the top rows are not ordered uniquely, so the order is DuckDB's to choose",
-        "settings": "a setting in force on this connection is one the device path does not reproduce",
+        "settings": "preserve_identifier_case changes the output names in a way the rewritten statement cannot follow",
     }
 
     def _detail(self) -> str:
@@ -1911,8 +2242,29 @@ class Connection:
             path += f" — {d.why}"
         return path
 
+    def _route_guarded(self, query: Any, parameters) -> Any:
+        """`_route_body`, with any error the wrapper's OWN catalog and settings
+        queries raise turned into a decline: the user's statement then runs as
+        written and DuckDB answers it, or raises its own error. (Measured: under
+        `SET max_expression_depth = 8` on DuckDB 2.0.1 the name resolution's
+        `duckdb_tables()` read does not bind, while the user's GROUP BY does —
+        the wrapper raised a Binder Error for a statement DuckDB answers.)"""
+        try:
+            return self._route_body(query, parameters)
+        except _SettingsMoved:
+            raise
+        except duckdb.Error as e:
+            self._log(f"routing failed, statement left to DuckDB: {str(e)[:160]}")
+            self._last.rewritten = False
+            self._last.reason = "error"
+            self._last.detail = ("the rewrite raised while deciding, so DuckDB answers the statement as written: "
+                                 + str(e).splitlines()[0][:200])
+            self._last.sql = ""
+            return query
+
     def _route_body(self, query: Any, parameters) -> Any:
         self._last = LastRewrite(statement=query if isinstance(query, str) else "")
+        self._last_plannable = False
         self._timing_decision = None
         self._detail_decision = None
         self._last_tags = []
@@ -1955,9 +2307,20 @@ class Connection:
         for s in non_select:
             if _classify.is_transaction(s):
                 self._tx_open = _classify.transaction_opens(s)
-            self._invalidate_all(s.type)
+            if s.type == "CREATE" and _TEMP_RE.search(s.query or ""):
+                self._private = True
+            kind = self._set_kind(s) if s.type in ("SET", "PRAGMA") else None
+            if kind is not None:
+                # §5.11: a SET that can change no resident data and no decision drops
+                # nothing; one of the settings decisions carry drops only what
+                # depends on it, at the next statement that reads it
+                self._on_set(kind, s.query)
+                continue
+            # a BEGIN changes no name's meaning (its COMMIT / ROLLBACK does)
+            self._invalidate_all("BEGIN" if _classify.is_transaction(s) and self._tx_open else s.type)
             if s.type in ("SET", "VARIABLE_SET", "ATTACH", "DETACH", "PRAGMA", "LOAD"):
                 self._refresh_after = True      # settings change when it has RUN
+                self._bump_after = self._bump_after or self._family_visible(s.query)
         if not self._transparent:
             self._last.reason = "off"
             return query
@@ -2187,6 +2550,7 @@ class Connection:
         self._last.tag = tags[0] if tags else ""
         self._last_tags = tags
         self._last.engine = "nested"
+        self._last_plannable = False             # the outer part is the user's text (§5.11)
         self._last.sql = final
         return final
 
@@ -2199,7 +2563,7 @@ class Connection:
             # a view the statement uses was redefined (any connection): rebuild from the new definition
             self._flat_cache.pop(sql, None); self._flat_views.pop(sql, None)
             self._view_catalog = None
-            self._cache.pop((self._normalise(flat)[0], self._settings_key), None)
+            self._cache.pop((self._normalise(flat)[0], ""), None)
             flat = None
         if flat is None:
             flat = self._inline_ctes(self._inline_views(sql))
@@ -2224,6 +2588,11 @@ class Connection:
             if len(self._flat_cache) > 1024:
                 self._flat_cache.clear()
             self._flat_cache[sql] = flat
+            if not self._private:
+                shared = self._root()._shared_flat
+                if len(shared) > 1024:
+                    shared.clear()
+                shared[sql] = (flat, dict(self._flat_views[sql]) if sql in self._flat_views else None)
         return flat
 
     def _inline_views(self, sql: str) -> str:
@@ -2344,6 +2713,53 @@ class Connection:
             self._log(f"aggregate spelling failed: {str(e)[:120]}")
         return sql
 
+    def _adopt(self, key, borrowed_flat: bool = False) -> Optional["Decision"]:
+        """The family's decision for this template, when one was taken and every
+        setting it depends on reads the same on THIS connection now (one read of
+        those few values, which the statement's own check then reuses). A
+        connection with TEMP objects of its own takes none: a name may mean
+        something else there. Without this a fresh `con.cursor()` decided every
+        template again — parse, resolution, probes — and, never having measured
+        it, ran a template the family had measured slower than DuckDB on the
+        device (measured on pip 0.7.5: 8.4–11.2 ms against 4.7–6.0 ms native)."""
+        if self._private:
+            return None
+        d = self._root()._shared.get(key)
+        if d is None:
+            return None
+        # a decline sends the statement to DuckDB, which is right under any
+        # values: it is adopted unread (a decline that would not hold here costs
+        # speed, as a decline already does after a change the family cannot see)
+        # (a decline is adopted unread even on a borrowed folded text: whatever
+        # template that text names, DuckDB answers the statement as written)
+        if d.rewritten and self._read(tuple(d.settings)) != d.settings:
+            return None
+        self._cache[key] = d
+        return d
+
+    def _decide_now(self, sql: str, inner_out: Optional[int]) -> "Decision":
+        """A new decision, taken under the settings in force NOW (read fresh:
+        `_settings` may be from before a change made where the wrapper does not
+        look), with the settings it depends on recorded on it (§5.11)."""
+        self._decision_lane_names = set()
+        d = self._decide(sql, inner_out=inner_out)
+        self._decision_settings(d, sql)
+        # The values `_settings` holds may be from before a change made where the
+        # wrapper does not look, or a new cursor's copy of its parent's: they are
+        # only a hint. What the decision depends on is read fresh — the few values
+        # `_decision_settings` names, not all of them (a new cursor's first
+        # statement read 18) — and a decision taken under a value not in force is
+        # taken again under a full read. The statement's own check below reads
+        # nothing more: these values are this statement's.
+        if self._read(tuple(d.settings)) != d.settings:
+            self._refresh_settings()
+            self._prune_decisions()
+            self._decision_lane_names = set()
+            d = self._decide(sql, inner_out=inner_out)
+            self._decision_settings(d, sql)
+        d.timing_gen = self._root()._timing_gen
+        return d
+
     def _rewrite_text(self, sql: str, inner_out: Optional[int] = None) -> Optional[str]:
         """The rewritten SQL of ONE statement, or None with _last.reason set.
         `inner_out` (§4.23): this statement is an inner one and the statement
@@ -2364,18 +2780,42 @@ class Connection:
             self._last.detail = ("a CTE is declared AS MATERIALIZED, which the rewrite "
                                  "cannot preserve (json_serialize_sql drops the hint)")
             return None
-        sql = self._folded(sql)
+        self._ensure_catalog()
+        self._ensure_settings()
+        original = sql
+        # a fresh cursor may borrow the family's folded text of this statement: it
+        # is used only with a decision adopted under the same search path, current
+        # database and settings (`_adopt`), and folded here again otherwise
+        borrowed = None if (self._private or original in self._flat_cache) else \
+            self._root()._shared_flat.get(original)
+        if borrowed is not None and borrowed[1]:
+            borrowed = None             # a text built on views is checked against them: fold it here
+        sql = borrowed[0] if borrowed is not None else self._folded(original)
         t0 = time.perf_counter()
         template, literals = self._normalise(sql)
         # kept for _note_ties_loss: a tie belongs to the k this statement asked
         # for, not to every k the template is ever called with
         self._last_literals = literals
-        key = (template, self._settings_key + ("" if inner_out is None else f"|inner:{inner_out}"))
+        # §5.11: not keyed on the settings — each decision carries the values of
+        # the settings it depends on and is checked against them before it runs
+        key = (template, "" if inner_out is None else f"|inner:{inner_out}")
         d = self._cache.get(key)
         if d is None:
-            d = self._decide(sql, inner_out=inner_out)
+            d = self._adopt(key, borrowed_flat=borrowed is not None)
+        if d is not None and borrowed is not None:
+            self._flat_cache[original] = sql
+        elif borrowed is not None:
+            sql = self._folded(original)
+            template, literals = self._normalise(sql)
+            self._last_literals = literals
+            key = (template, "" if inner_out is None else f"|inner:{inner_out}")
+            d = self._cache.get(key)
+        if d is None:
+            d = self._decide_now(sql, inner_out)
             d.literals = literals
             self._cache[key] = d
+            if not self._private:
+                self._root()._shared.setdefault(key, d)
         elif d.literal_sensitive and literals != d.literals:
             # a computed lane embeds a literal (substr(s, 1, 2), a LIKE pattern,
             # an OR of comparisons): another literal tuple is another statement
@@ -2385,7 +2825,7 @@ class Connection:
                     self._last.reason = "threshold"
                     self._last.detail = "16 literal variants of one template already decided"
                     return None
-                v = self._decide(sql, inner_out=inner_out)
+                v = self._decide_now(sql, inner_out)
                 v.literals = literals
                 d.variants[literals] = v
             d = v
@@ -2404,19 +2844,28 @@ class Connection:
             if d.measured_declined:
                 self._timing_decision = d        # its native runs keep its native time; it may be re-measured
             return None
-        # §5.11: the settings in force now, on this connection, are the ones the
-        # decision was taken under (else _SettingsMoved: decided again) and,
-        # where a lane's values depend on them, the ones the sets were built under.
-        # Before residency: nothing may be uploaded for a decision that is stale.
-        declined = self._check_settings(d)
-        if declined is not None:
-            self._last.reason = declined
-            return None
+        # §5.11: an eager upload runs on THIS connection, under its settings, so a
+        # stale decision is caught before anything is uploaded for it. Otherwise the
+        # check waits until the statement is known to run on the device (below):
+        # a statement that ends up on DuckDB pays no read. (A background upload
+        # queued for a stale decision is waste, not a wrong answer: its lanes are
+        # named after the settings they are built under, and built under them.)
+        if self._residency_mode == "eager":
+            declined = self._check_settings(d)
+            if declined is not None:
+                self._last.reason = declined
+                return None
         self._timing_decision = d
         self._last.form = d.form
         self._last.tag = d.tag
         self._last_decision = d
-        # residency
+        # residency — every upload that has DuckDB compute a lane of this decision
+        # runs under the lane settings those lanes are named after (§5.11). A plain
+        # base set, a row-count sentinel and a join materialised on the device get
+        # no env: no setting changes them, and an upload cursor under
+        # lock_configuration must not be asked to SET anything for them.
+        def note(tag, *a, **k):
+            return self._manager.note_candidate(tag, *a, env=d.env if self._computes_lanes(tag, k) else None, **k)
         if self._residency_mode == "manual":
             if not self._manager.is_ready(d.tag) and not self._extension_has_ready_set(d.tag):
                 self._last.reason = "manual"
@@ -2425,7 +2874,7 @@ class Connection:
             if d.join is not None:
                 for b in d.join.base:
                     if b.sentinel:
-                        self._manager.note_candidate(b.tag, "", steps=[b.upload_sql])
+                        note(b.tag, "", steps=[b.upload_sql])
                     elif getattr(self, "_store", False) and b.store_lanes:
                         # stage B: a base set is a view over its table's store
                         parts = b.tag.split(":")
@@ -2438,17 +2887,17 @@ class Connection:
                         missing = [l for l in b.store_lanes if l[0] not in have]
                         bident = _resolve.Identity(parts[2], parts[3], parts[4], int(parts[5]), {})
                         up_name, up_sql = _rewrite.store_upload_sql(bident.tag, missing, f"{b.fqn} AS {_join.OUTER_ALIAS}") if missing else ("", "")
-                        self._manager.note_candidate(b.tag, up_sql, fqn=b.fqn,
+                        note(b.tag, up_sql, fqn=b.fqn,
                                                      est_bytes=estimate_set_bytes(d.base_rows.get(b.tag, d.set_rows), max(1, len(missing))),
                                                      upload_name=up_name, store_key=skey,
                                                      store_lanes=[l[0] for l in b.store_lanes],
                                                      post_sql=["SELECT gpu_prepare_resident('%s')" % b.tag.replace("'", "''")])
                     else:
-                        self._manager.note_candidate(b.tag, b.upload_sql, fqn=b.fqn,
+                        note(b.tag, b.upload_sql, fqn=b.fqn,
                                                      est_bytes=estimate_set_bytes(d.base_rows.get(b.tag, d.set_rows),
                                                                                   _tag_lanes(b.tag)))
             for b in d.sentinels:
-                self._manager.note_candidate(b.tag, "", steps=[b.upload_sql])
+                note(b.tag, "", steps=[b.upload_sql])
             if d.store_key and d.join is None:
                 up_name, up_sql, missing = self._store_upload(d)
                 # the sort cache is charged only when the key lane itself is being
@@ -2456,7 +2905,7 @@ class Connection:
                 narrow = getattr(self, "_narrow", False)
                 widths = [d.lane_widths.get(n, 8) for n in missing] if narrow and missing else None
                 kw = (d.lane_widths.get(d.key_lane, 8) if narrow else 8) if d.key_lane in missing else 0
-                st = self._manager.note_candidate(d.tag, up_sql, fqn=d.fqn,
+                st = note(d.tag, up_sql, fqn=d.fqn,
                                                   deps=[b.tag for b in d.sentinels] or None,
                                                   est_bytes=estimate_set_bytes(d.set_rows, max(1, len(missing)),
                                                                                widths, kw),
@@ -2468,7 +2917,7 @@ class Connection:
                 # estimate stays an upper bound either way — it still charges
                 # the '-' slot a full 8-byte lane — but not a cache that will
                 # never be built.
-                st = self._manager.note_candidate(d.tag, d.upload_sql, fqn=d.fqn,
+                st = note(d.tag, d.upload_sql, fqn=d.fqn,
                                                   deps=([b.tag for b in d.join.base] if d.join is not None
                                                         else [b.tag for b in d.sentinels] or None),
                                                   steps=d.join.steps_sql if d.join is not None else None,
@@ -2520,6 +2969,17 @@ class Connection:
             self._resnap_after = False
             self._last.reason = "not_resident"
             return None
+        if self._residency_mode != "eager":
+            declined = self._check_settings(d)
+            if declined is not None:
+                self._last.reason = declined
+                return None
+        # §5.11: a prepared plan keeps what DuckDB bound when it was prepared. The
+        # rewritten statement's own text is built from a closed set of constructs
+        # whose binding depends only on settings the decision carries; text the
+        # USER wrote (expressions over aggregates, the outer part of a nested
+        # statement) can depend on any session setting, so it is never prepared.
+        self._last_plannable = d.wrap is None
         self._last.rewritten = True
         self._last.sql = out
         return out
@@ -2685,10 +3145,19 @@ class Connection:
         judged by _check_bound, which every lane and every uploaded join runs
         before anything reaches the device. A name with no CONSISTENT overload
         is refused. A built-in macro (nullif, ...) is accepted when its
-        definition names no refused function."""
+        definition names no refused function.
+
+        §5.11: and in every case the name must be in the audited allow-list of
+        functions of their arguments only (`_functions`), and must mean the
+        built-in on every connection: a name with any entry the user made — a
+        macro in any schema or in this connection's TEMP catalog (the upload
+        cursor would bind the built-in), a function registered through
+        `create_function` (listed `internal` like a built-in) — is refused. The
+        catalog is read again whenever the family's catalog generation moved."""
         if self._function_stability is None:
             ok: Dict[str, bool] = {}
             mixed: Dict[str, Dict[Tuple[str, ...], set]] = {}
+            version = duckdb.__version__
             try:
                 rows = self._raw.execute(
                     "SELECT lower(function_name), function_type, stability, internal, macro_definition, "
@@ -2702,12 +3171,13 @@ class Connection:
                     stabs = set().union(*sigs.values())
                     if stabs != {"CONSISTENT"}:
                         mixed[fname] = sigs
+                shadowed = {r[0] for r in rows if not r[3]} | set(self._root()._udf_names)
                 bad = {f for f, sigs in mixed.items()
-                       if not any(s == {"CONSISTENT"} for s in sigs.values())} | self._SESSION_FUNCTIONS
+                       if not any(s == {"CONSISTENT"} for s in sigs.values())} | self._SESSION_FUNCTIONS | shadowed
                 macros: Dict[str, List[str]] = {}
                 for fname, ftype, stab, internal, mdef, _ in rows:
                     if ftype == "scalar":
-                        ok[fname] = ok.get(fname, True) and fname not in bad
+                        ok[fname] = ok.get(fname, True) and fname not in bad and _functions.is_pure(fname, version)
                     elif ftype == "macro" and internal:
                         macros.setdefault(fname, []).append(mdef or "")
                     else:
@@ -2718,7 +3188,8 @@ class Connection:
                     tokens = set()
                     for d in defs:
                         tokens |= {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", d)}
-                    ok[fname] = ok.get(fname, True) and not (tokens & bad) and "select" not in tokens
+                    ok[fname] = (ok.get(fname, True) and not (tokens & bad) and "select" not in tokens
+                                 and fname not in shadowed and _functions.is_pure(fname, version))
             except Exception as e:
                 self._log(f"function catalog probe failed: {e}")
                 ok, mixed = {}, {}
@@ -2741,6 +3212,19 @@ class Connection:
             return any(Connection._zoned_type(v) for k, v in t.items() if k != "id")
         if isinstance(t, list):
             return any(Connection._zoned_type(v) for v in t)
+        return False
+
+    @staticmethod
+    def _string_type(t) -> bool:
+        """Is a bound type (or anything nested in it) a string, which the
+        collation can compare differently?"""
+        if isinstance(t, dict):
+            tid = str(t.get("id") or "").upper()
+            if tid in ("VARCHAR", "CHAR", "BLOB") or "STRING" in tid:
+                return True
+            return any(Connection._string_type(v) for k, v in t.items() if k != "id")
+        if isinstance(t, list):
+            return any(Connection._string_type(v) for v in t)
         return False
 
     @staticmethod
@@ -2774,6 +3258,8 @@ class Connection:
         if plan.get("error"):
             raise _rewrite.Decline("shape", f"expression plan unavailable: {str(plan.get('error_message'))[:80]}")
 
+        feats = set()
+
         def walk(x) -> None:
             if isinstance(x, list):
                 for v in x:
@@ -2784,6 +3270,26 @@ class Connection:
             if "expression_class" in x:
                 if self._zoned_type(x.get("return_type")):
                     raise _rewrite.Decline("shape", "time-zone-aware value inside an expression")
+                # §5.11: what the lane's value can follow (`_lane_env`)
+                cls = x.get("expression_class")
+                if self._string_type(x.get("return_type")):
+                    feats.add("string")
+                if str((x.get("return_type") or {}).get("id") or "").upper() in ("DOUBLE", "FLOAT", "REAL"):
+                    feats.add("division")      # ieee_floating_point_ops: NaN / inf against errors and NULLs
+                if cls == "BOUND_SUBQUERY":
+                    feats.add("subquery")
+                elif cls == "BOUND_LAMBDA":
+                    feats.add("lambda")
+                elif cls == "BOUND_CONSTANT" and (x.get("value") or {}).get("is_null", False):
+                    feats.add("null")
+                elif cls in ("BOUND_FUNCTION", "BOUND_AGGREGATE"):
+                    nm = str(((x.get("qname") or {}).get("path") or [x.get("name") or ""])[-1]).lower()
+                    if nm in _DIVISION_FUNCTIONS:
+                        feats.add("division")
+                    elif "sort" in nm or "grade_up" in nm or "aggr" in nm:
+                        feats.add("sort")
+                    elif nm.startswith("regexp") or nm in ("~", "!~", "similar_to"):
+                        feats.add("regex")
                 if x.get("expression_class") == "BOUND_FUNCTION":
                     path = (x.get("qname") or {}).get("path") or [x.get("name") or ""]
                     fname = str(path[-1]).lower()
@@ -2800,6 +3306,14 @@ class Connection:
                         return
                     if fname in self._SESSION_FUNCTIONS:
                         raise _rewrite.Decline("shape", f"function {fname} reads session state")
+                    # §5.11: what a macro expanded to is judged too, and an overload
+                    # the audit refused by its argument count (age(TIMESTAMP) reads
+                    # the current date) declines although its name may stand
+                    why = _functions.impure_bound(fname, len(args))
+                    if why is not None:
+                        raise _rewrite.Decline(
+                            "shape", f"function {fname} with {len(args)} argument(s) depends on more than "
+                                     f"its arguments ({why})")
                     sigs = self._mixed_overloads.get(fname)
                     if sigs is not None:
                         sig = tuple(self._plan_type_name(a) for a in args)
@@ -2810,6 +3324,7 @@ class Connection:
                 walk(v)
 
         walk(plan.get("plans"))
+        return feats
 
     def _expr_to_sql(self, expr_json: str) -> str:
         if self._select_template is None:
@@ -2829,7 +3344,7 @@ class Connection:
             except Exception as e:
                 raise _rewrite.Decline("shape", f"expression does not bind: {str(e)[:80]}")
             try:
-                self._check_bound(f"SELECT {sql} AS c FROM {fqn}")
+                self._expr_feats[key] = self._check_bound(f"SELECT {sql} AS c FROM {fqn}")
             except _rewrite.Decline as d:
                 t = d
             self._expr_types[key] = t
@@ -2841,6 +3356,8 @@ class Connection:
         """(tree with expressions lowered to virtual columns, {name: Computed},
         single-table identity or None)."""
         upload = isinstance(low, _join.LoweredUpload)
+        # §5.11: a computed lane's name carries the lane settings its value can
+        # depend on (`_lane_env`), so a lane built under other values is another lane
         if upload:
             # §4.13: lanes are expressions over the JOINED row — any tables, qualified names
             columns = low.columns
@@ -2869,7 +3386,8 @@ class Connection:
                                 deserialize=self._expr_to_sql,
                                 describe=lambda ti, sql: self._expr_type(src, sql),
                                 function_ok=self._function_ok, identity=lambda ti: src,
-                                resolve_table=lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t))
+                                resolve_table=lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t),
+                                env_of=lambda ti, sql: self._lane_env(src, sql))
         else:
             oa = _join.OUTER_ALIAS
             lw = _exprs.Lowerer(columns, table_of, real_of, probe_of=lambda c: c,
@@ -2878,7 +3396,8 @@ class Connection:
                                 function_ok=self._function_ok,
                                 identity=lambda ti: idents[ti].fqn,
                                 resolve_table=lambda c, sch, t: _resolve.resolve(self._raw, c, sch, t),
-                                sql_qualifier=oa, probe_qualifier=oa if low is None else "gpudb_j0")
+                                sql_qualifier=oa, probe_qualifier=oa if low is None else "gpudb_j0",
+                                env_of=lambda ti, sql: self._lane_env(f"{idents[ti].fqn} AS {oa}", sql))
         return lw.lower(tree), lw.computed
 
     def _validate_join_condition(self, e) -> None:
@@ -2911,12 +3430,15 @@ class Connection:
         if hit is None:
             hit = "ok"
             try:
-                self._check_bound(f"SELECT 1 FROM {src}")
+                self._expr_feats[key] = self._check_bound(f"SELECT 1 FROM {src}")
             except _rewrite.Decline as d:
                 hit = d
             self._expr_types[key] = hit
         if isinstance(hit, _rewrite.Decline):
             raise hit
+        # §5.11: the join DuckDB computes on the upload cursor follows the lane
+        # settings its conditions can follow, like a lane
+        self._decision_lane_names |= self._lane_names(self._expr_feats.get(key), src)
         return low
 
     def _match(self, sql: str, mode: str = "device"):
@@ -3327,7 +3849,14 @@ class Connection:
                 d.store_all = lanes
         else:
             try:
-                jr = (_join.plan_upload_residency(low, plan, computed) if isinstance(low, _join.LoweredUpload)
+                jr = (_join.plan_upload_residency(low, plan, computed,
+                                                  env=self._env_token(tuple(n for n in _LANE_SETTINGS if n in (
+                                                      self._decision_lane_names or set(_LANE_SETTINGS)))))
+                      if isinstance(low, _join.LoweredUpload)
+                      # a join over base sets is materialised in the extension: no
+                      # setting reaches the materialisation, and a computed lane in a
+                      # base set carries its settings in its own name, which is in the
+                      # base set's tag and so in the final set's digest (§5.11)
                       else _join.plan_residency(low, plan, computed))
             except _rewrite.Decline as e:
                 self._log(f"declined ({e.reason}): {e.detail}")

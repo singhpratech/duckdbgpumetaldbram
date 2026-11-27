@@ -2161,7 +2161,11 @@ sibling, which had decided `SELECT s, count(*) … GROUP BY s` under binary
 collation, kept answering it from the device — 6000 groups where DuckDB
 returns 3000. The wrapper re-read the settings of the cursor that ran the
 `SET` and of nobody else, and a new cursor copied its parent's cached values
-instead of reading its own.
+instead of reading its own. A second review (2026-11-27) found the output names
+under `preserve_identifier_case = 'uppercase'`, the catalog as an input to a lane
+(a TEMP macro, a Python function, one-argument `age()`), a `SET` that dropped
+every resident set, and cursors without their parent's capabilities; each is
+covered below.
 
 **Which settings are shared.** Measured with pairs of connections on one
 database (a `cursor()`, and a second `duckdb.connect()` of the same file in
@@ -2192,83 +2196,280 @@ So what the wrapper saw its own cursor do proves nothing about the settings
 in force: a sibling, `SET GLOBAL`, `RESET`, a plain `duckdb` cursor on the
 same database, or `con._raw` itself can move them.
 
-**Which of them can change an answer.** Two different things depend on
-settings, and they are checked differently:
+**Which of them can change an answer.** Three different things depend on
+settings, and each is made safe differently:
 
-1. *The decision and its rendering* — `default_order` / `default_null_order`
-   (the rendered ORDER BY, which rows a top-k returns, where a NULL group
-   sorts), `default_collation` (a VARCHAR key or predicate is only taken under
-   binary collation), `integer_division` and `regex_match_operator_semantics`
-   (both act in the PARSER: `/` becomes `//`, `~` binds a partial or a full
-   match, so a cached decision carries the old meaning in its lane text),
-   `old_implicit_casting` (whether `length(k)` over a BIGINT binds at all),
-   `preserve_identifier_case` (the output names), `search_path` and the
-   current database (which table a name is). These are `_SETTINGS_READ`.
-2. *The values a resident lane holds* — a computed lane, a key join's
-   materialisation and a subquery sentinel are SQL that DuckDB parses and
-   evaluates on the upload cursor, which is a connection of its own and does
-   not carry the user's session values: a division by zero there is an
-   infinity, an error or a NULL by `ieee_floating_point_ops` /
-   `error_on_division_by_zero`, a string comparison follows the collation, and
-   so on. Measured on 1.5.6: a connection that ran
-   `SET ieee_floating_point_ops = false` for itself got `[]` for
-   `… WHERE (x / 0) IS NULL GROUP BY k` from the background-built set, where
-   DuckDB returns every group — on the wrapper's own connection, no sibling
-   involved. These are `_LANE_SETTINGS`. A plain column lane is a cast of the
-   column and depends on none of them.
+1. *The decision and its rendering.* Which table a name is (`search_path`, the
+   current database); the rendered ORDER BY — which rows a top-k returns, where
+   a NULL group sorts (`default_order`, `default_null_order`); whether a VARCHAR
+   key, predicate or output may be taken at all (`default_collation`: only
+   binary); what a `/` in the statement means and what x / 0 is
+   (`integer_division` — applied by the PARSER on 2.0, where `v / 2` round-trips
+   as `(v // 2)`, but at evaluation on 1.5, where the text stays `v / 2` —
+   `ieee_floating_point_ops`, `error_on_division_by_zero`); the output names
+   (`preserve_identifier_case`: measured on 1.5.6, where it is a BOOLEAN, and on
+   2.0.0 / 2.0.1, where it is a VARCHAR that also takes `'uppercase'` and keeps
+   the spelling it was SET with — false / `'lowercase'` fold unquoted aliases
+   and arguments down, so `AS Total` comes back `total` and the rewritten
+   statement's alias for `"Kk"` would come back `kk`; `'uppercase'` folds them
+   up, so `sum(v)` comes back `sum(V)` and `AS m` `M`, and a lower-case name is
+   no longer safe; a column reference keeps the catalog's spelling under every
+   value, quoted names are never folded).
+2. *The values of a lane DuckDB computes.* A computed lane (in a single-table
+   set or in a key join's base set), a join result uploaded as one set and a
+   subquery lane are SQL that
+   DuckDB evaluates on the upload cursor — a connection of its own, without the
+   user's session values. What they hold can depend on `default_order` /
+   `default_null_order` (`list_sort`, ordered aggregates, a subquery's ORDER BY:
+   `WHERE list_sort([v, k])[1] < 20` changes with the order), the collation,
+   the division settings, `regex_match_operator_semantics`,
+   `old_implicit_casting`, `dialect_compatibility_mode`,
+   `legacy_disable_null_type`, `scalar_subquery_error_on_multiple_rows` (a
+   subquery with two rows is an error or a value), `order_by_non_integer_literal`,
+   `lambda_syntax` (listed by 1.5; 2.0.x accepts it unlisted, and no lane holds
+   a lambda, so it is carried for safety only) and `max_expression_depth`
+   (whether it binds at all).
+   Measured on 1.5.6: `SET ieee_floating_point_ops = false` on the wrapper's own
+   connection, with background residency, got `[]` for
+   `… WHERE (x / 0) IS NULL GROUP BY k` where DuckDB returns every group. These
+   are `_LANE_SETTINGS`. A plain column lane is a cast of the column and depends
+   on none of them, and a key join over plain base sets is materialised inside
+   the extension from them, so no setting reaches it either. A lane's value can
+   also depend on the CATALOG — which function a name is, which type a cast
+   names — and on things no setting describes: the clock, the current date, a
+   random state, a session variable (below, *the catalog*).
+3. *What DuckDB binds in a prepared plan.* The wrapper PREPAREs a rewritten
+   statement it has seen before and EXECUTEs it from then on, and a prepared
+   plan keeps what was bound when it was prepared: a nested rewrite whose outer
+   part casts a `TIMESTAMPTZ` to VARCHAR kept returning the old zone's text
+   after `SET TimeZone` (1.5.6). Any session setting can matter there, because
+   that outer part is the user's SQL.
 
-`TimeZone` and `Calendar` are not read: no time-zone-aware value reaches the
-device (a `TIMESTAMPTZ` key, a predicate on one and every expression over one
-decline — `_check_bound`, measured on 2.0.1), so neither can move a device
-answer. `dialect_compatibility_mode` is read although no shape was found whose
-answer it moves (`'spark'` changed none of `7/2`, `1/0`, `~`, list indexing,
-string comparison or a GROUP BY probed on 2.0.1): it is one more value in a
-read that is taken anyway.
+**The mechanism** (`connection.py`):
 
-**The mechanism** (`connection.py`, `_check_settings`):
+- *Each decision carries the settings it depends on and their values*
+  (`_decision_settings`, from the table atop the module): always `search_path`,
+  the current database, `preserve_identifier_case` and `max_expression_depth`
+  (whether the user's statement binds at all: 1.5.6 refuses `SELECT k, sum(v) …
+  GROUP BY k` under 8 while the rewritten statement answered it, measured; below
+  DuckDB's default of 1000 every statement is left to DuckDB); the orders when the
+  statement has an ORDER BY or a LIMIT; the collation when a key, predicate or
+  output is VARCHAR; the division settings when the statement has a `/` or an
+  `avg`; the lane settings its lanes can follow (below) when DuckDB computes a
+  lane the decision reads (`_lane_sensitive`: a computed lane in its own set or
+  in a join's base set, a join result uploaded as one set, a subquery lane's
+  sentinel — not a key join over plain base sets, which no setting reaches). A
+  decision may be taken on
+  values read earlier, or, for a new cursor, on its parent's values: those are a
+  hint, never trusted — the values the new decision depends on are read fresh
+  at once (a handful, not every setting), and a decision taken under a value not
+  in force is taken again under a full read.
+- *Before a statement runs on the device* — after the set is known to be ready
+  and the foreign-write check has passed, so a statement that ends on DuckDB
+  (not resident, refused for memory, manual, a foreign write) reads nothing — the
+  wrapper reads exactly those settings on the user's connection in one
+  `SELECT system.main.current_setting(…), …` (qualified, so a user macro of the
+  same name cannot stand in) and compares (`_check_settings`). In eager mode the
+  check comes before the upload, which runs on the user's connection. If a value
+  moved, the decisions taken under values no longer in force are dropped, with
+  the declines that were not measured (a shape that did not bind under the old
+  value may bind now) — others, and their measured verdicts, stay
+  (`_prune_decisions`) — and the statement is decided again.
+- *A lane's settings are part of its identity.* The name of every lane DuckDB
+  computes carries a digest of the lane settings its value can follow, read off
+  the lane's bound plan, which `_check_bound` walks anyway (`_lane_env`):
+  `old_implicit_casting`, `dialect_compatibility_mode` and
+  `max_expression_depth` always; the two default orders where something in it
+  sorts (`list_sort`, the grade_up and reverse-sort forms, `list_aggregate` and
+  the list macros over it); the collation where any value in it is a string;
+  the three division settings where it divides, takes a remainder or computes in
+  floating point (IEEE semantics); the regex semantics where it matches one; the
+  NULL type where it holds a NULL literal; the lambda syntax where it holds a
+  lambda; and with a subquery (planned as a join, so found by its text) the
+  scalar-subquery and ORDER BY literal settings on top of what its plan holds.
+  `k % 7` follows 6 of the 14, `l_extendedprice * (1 - l_discount)` 3. The tag of
+  a join result uploaded as one set carries those its conditions and lanes
+  follow, and the set records the values (`SetState.env`). A decision reads only
+  these before it runs: on TPC-H at SF1 a statement with lanes now reads 7–14
+  values where it read 17. Only a set
+  whose upload has DuckDB compute a lane gets an env; a plain base set, a
+  row-count sentinel and a join materialised on the device get none. The upload
+  cursor is brought to exactly those values once per upload session of the set,
+  before its first statement — one read, then a `SET SESSION` for each value that
+  differs and for nothing else (`ResidencyManager.apply_env`). So a connection
+  that overrides a lane setting for its session gets lanes built under its own
+  value, next to everyone else's (measured with two sibling cursors under
+  different `integer_division`, `default_order`, `default_null_order`,
+  `scalar_subquery_error_on_multiple_rows`, `error_on_division_by_zero`,
+  `regex_match_operator_semantics`, `ieee_floating_point_ops` on 1.5: each gets
+  its own native answer from the device, alternating changes neither); a
+  database-wide move of one builds new lanes only for the statements whose
+  lanes depend on it and leaves every plain-column set resident; and a set built
+  under one value can never answer under another. A plain-column set sets
+  nothing, so an upload under `lock_configuration = true` proceeds; a lane whose
+  values could not be put in force is refused like any upload that raised.
+- *What a SET drops* (`_set_kind`). Through any wrapper cursor: a setting that
+  changes no answer, no resident value and nothing a decision is taken on —
+  threads, memory, temp space, progress bars, profiling, logging, checkpointing
+  (`_INERT_SETTINGS`, and the no-argument PRAGMAs of the same) — drops nothing; a
+  measured verdict is re-timed at its next execution, since native's speed can
+  move with threads or memory. A setting decisions carry (`_SETTINGS_READ`, its
+  aliases `null_order` and `schema`, a `USE`) drops no resident set: when it has
+  run, the connection re-reads and drops the decisions whose values moved, and a
+  SET other connections can see moves the family's generation, so each sibling
+  does the same before its next decision. `TimeZone` / `Calendar` drop what the
+  connection decided (no lane can hold a time-zone-aware value, so no set
+  depends on them), and a GLOBAL one does so for every sibling. Anything else — a
+  `SET VARIABLE`, a setting not classified here, a PRAGMA that is a statement, a
+  LOAD — drops every resident set and decision, as any statement other than a
+  SELECT does. Measured from a sibling cursor in background mode: after `SET
+  threads`, `SET memory_limit`, `SET enable_progress_bar`, `PRAGMA
+  disable_progress_bar`, `RESET threads`, `SET SESSION integer_division`, a
+  plain and a GLOBAL `default_order` / `default_null_order`, `SET TimeZone`, `SET
+  GLOBAL TimeZone`, `SET search_path`, a plain set, a computed lane `k % 7` and a
+  key join were each answered from the device by the next statement, with no
+  upload in between; on the unchanged wrapper each of them dropped every set of
+  the family and the next statements waited for the uploads.
+- *Only the wrapper's own text is prepared.* A rewritten statement is built from
+  a closed set of constructs (the device table functions, the dictionary join,
+  the guards, casts to the native output types, `make_timestamp`, integer
+  arithmetic, the `avg` quotient, ORDER BY / LIMIT over its outputs); what they
+  bind depends on the orders, the collation, the division settings and the
+  output names, which the decision carries. A statement with text the USER wrote
+  in it — expressions over aggregates, the outer part of a nested rewrite — is
+  never prepared, so DuckDB binds it under the settings in force every time.
+  That costs what the PREPARE saved on those two shapes: 0.12–0.15 ms per execution on DuckDB 2.0.1 and 0.01–0.35 ms (typically 0.17) on 1.5.6 — paired medians of 400 runs of the rewritten text against an EXECUTE of the same text, 4M rows, load average 31–41 — not nothing. Getting it
+  back safely would need the plan keyed on every setting the user's text can
+  bind under — TimeZone and Calendar for a time-zone-aware cast, the collation,
+  the division and casting settings, the search path for a name — read before
+  every execution; the read of that many values (0.17–0.43 ms measured for 12–16)
+  costs more than the PREPARE saves, so it is not taken.
+- *Cursors.* A cursor has every capability its parent probed (the exact path,
+  joins, the store, the global aggregate, narrow lanes: `_CAPABILITIES`). It reads
+  nothing when it is made, and it decides nothing the family has decided: a
+  template's decision is kept on the family's root (`_shared`), and a cursor that
+  has not seen the template ADOPTS it — measured verdict and all — when every
+  setting the decision depends on reads the same on the cursor (a decline is
+  adopted unread: DuckDB answers it either way), together with the folded text
+  of the statement and the list of tables above the floor. A cursor with a TEMP
+  object of its own (a CREATE with TEMP, `register`) neither adopts nor
+  publishes; every write or catalog move empties the shared decisions, as it
+  empties a connection's own. Measured on pip 0.7.5, a GROUP BY through a fresh
+  `con.cursor()` per statement ran on the device at 8.4–11.2 ms against 4.7–6.0 ms
+  native, and `SELECT 1` through one cost 1.1 ms against 0.19 ms: a reused cursor
+  was as fast as the root (4.26 against 4.26 ms, 20M rows), so it was not the
+  path the missing capabilities sent it down but the fresh cursor deciding every
+  template again (3.2 ms of parse, resolution and probes), reading the table
+  catalog for the floor filter (0.7 ms), and — never having measured anything —
+  running on the device a template the root had measured slower than DuckDB.
+  Now (perf gate, provisional, load 7): 4.60 ms against 4.72 native and 8.36 for
+  0.7.5; `SELECT 1` 0.22 against 0.19 native and 1.14 for 0.7.5. A `SET` another connection can see (a database-wide setting,
+  anything GLOBAL) moves the family's generation; a sibling re-reads only when its
+  next statement reaches a decision.
+- `preserve_identifier_case` is read for every decision. Under `true` /
+  `'preserve_case'` nothing changes; under false / `'lowercase'` a statement whose
+  output names carry upper case declines (`settings`) and lower-case names stay on
+  the device (they come out the same); under `'uppercase'`, and any value this
+  client has not measured, every statement declines — or, over a table whose name
+  the folding changes, does not resolve (`not_found`). The answer is DuckDB's
+  either way, names and types included.
 
-- Before a statement whose decision says *rewrite* — and before anything is
-  uploaded for it — the wrapper reads `_SETTINGS_READ` and the current
-  database on the user's connection in ONE `SELECT current_setting(…), …`.
-  If the row is not the one the connection's caches were filled under,
-  everything the connection decided goes (`_drop_local_caches`: decisions,
-  plans, folds, nested entries, tie verdicts) and the statement is decided
-  again from nothing under the new row; the family's settings generation
-  moves, so every sibling does the same before its next statement. A
-  statement that goes to DuckDB never pays the read: it is taken only where a
-  decision would otherwise put the statement on the device.
-- The resident sets are built under one set of lane settings, `_lane_env` on
-  the family's root (the database's values at connect), and the manager's
-  upload cursor has them pinned with `SET SESSION` before its next upload
-  whenever they move (`ResidencyManager.set_session_env`), so a `SET GLOBAL`
-  from anywhere cannot change them under a set unnoticed. A decision that
-  reads a lane whose values depend on them (`_lane_sensitive`) runs on the
-  device only where the connection's own lane settings are `_lane_env`. Where
-  they are not, the database's values are read on a fresh cursor: if the
-  DATABASE moved, `_lane_env` follows it, the upload cursor is re-pinned and
-  every resident set is dropped and rebuilt; if the CONNECTION overrides a
-  value for its own session, the statement is DuckDB's
-  (`reason == "settings"`) and the sets stay for everyone else.
-- A new cursor reads its own settings instead of copying its parent's: a
-  value the parent set for its session only is not the cursor's.
-- `preserve_identifier_case` off declines every rewritten statement
-  (`settings`): the rewritten statement names its outputs with unquoted
-  aliases, which that setting folds — `"Kk"` came back as `kk`, also on a
-  connection that set it itself before its first statement.
+*A wrapper query that fails leaves the statement to DuckDB.* Under `SET
+max_expression_depth = 8` on 2.0.1 the wrapper's own `duckdb_tables()` read
+during name resolution does not bind although the user's GROUP BY does, and the
+wrapper raised a Binder Error for a statement DuckDB answers. Any DuckDB error
+while a statement is routed is now a decline (`error`), and the statement runs as
+written (`_route_guarded`).
 
-**Cost.** One round trip per statement that runs on the device, nothing for a
-statement that goes to DuckDB; the database-value read of the lane rule runs
-only on a mismatch. The measured medians are in the 2026-11-26 entry of
-`docs/RESEARCH_NOTES.md`.
+**The catalog.** A lane is computed once, on the upload cursor, and answers every
+later statement, so what a function or a type NAME means is an input to it as
+much as a setting is, and so is anything a function reads besides its arguments.
 
-**Not covered.** A setting moved by another connection between this read and
-the statement's execution is the same window the foreign-write snapshot
-(§5.9) has; a relation from `sql()` that is read later than the call that
-built it widens it to the caller's first fetch. A decision DECLINED under a
-setting (a NOCASE collation, a session override) stays declined after the
-setting is put back by a connection the family does not see, until the family
-next sees a `SET`, a write or DDL — the answer is DuckDB's either way, so this
-costs speed only.
+- *Functions: an audited allow-list* (`python/gpudb/_functions.py`). DuckDB's
+  `stability` column is not the statement needed — one-argument `age(TIMESTAMP)`
+  is listed CONSISTENT and subtracts from the current date (`… WHERE age(ts) >
+  INTERVAL 1 HOUR` ran on the device and its lane was frozen at upload);
+  `current_localtimestamp` is CONSISTENT on 1.5 and 2.0.0; a function registered
+  with `create_function` is listed CONSISTENT and `internal` like a built-in. So
+  every scalar function and built-in macro with a CONSISTENT overload in
+  `duckdb_functions()` on 1.5.6, 2.0.0 and 2.0.1 (626 names besides the 284 ICU
+  collation functions) was read and classified: 514 depend on their arguments only (the allow-list); 112 do not or are not row-local values at all — 46 catalog and PostgreSQL-compatibility functions, 32 internal plumbing names, 16 that read the session or the connection (`current_setting`, `getvariable`, `version`, `current_database`, the `inet_*` family …), 10 aggregate and table macros, 5 that describe the expression rather than its value (`alias`, `get_type` …), 3 that read the clock — plus the 284 ICU collation functions and one-argument `age()`, refused by its argument count. Only a name in the
+  allow-list may stand in a lane, key, predicate or uploaded join condition, and
+  only where the running DuckDB has it as a built-in (37 of the names are absent
+  on 1.5.6, so a user function registered under one of them there is not taken
+  for it); the bound plan is judged as well, so a macro's expansion and an
+  overload refused by its argument count (`age` with one argument) decline too.
+  A name in neither list — what a new DuckDB adds — is refused until audited, and
+  the suite fails on the running DuckDB when it lists one
+  (`function_audit_checks`). The allow-list is the safer direction; what it cost
+  in coverage, measured: none on what the project runs — every function called in the wrapper and shell suites, the SQL tests and the 22 TPC-H queries that a lane accepted before is still accepted (the names the scan found refused, `json_serialize_sql`, `version` and the like, are the wrapper's own calls, never a lane), and TPC-H at SF1 on 2.0.1 takes the same route query by query as on main, 16 of 22 on the device with the thresholds and 19 of 22 without, rows identical.
+- *A name must mean the built-in on every connection.* A name with any entry the
+  user made — a macro in any schema, a macro in the connection's TEMP catalog
+  (which only that connection sees: the upload cursor binds the built-in), a
+  function registered through `create_function` — is refused in a lane, and so
+  is a built-in macro whose body names one. Measured before: a TEMP `lower`
+  macro made after `… WHERE lower(s) = 'a3'` was resident in background mode
+  left the device answering 40 groups where DuckDB returns none. A cast to a type
+  the catalog defines (`CREATE TYPE`, which a TEMP type can shadow and DDL can
+  redefine) declines; a base table a subquery lane reads is resolved like any
+  other name (a TEMP table declines, §5.1); `getvariable` and the session
+  functions decline.
+- *When the catalog can have changed, the family forgets what it read from it.*
+  Every statement through any wrapper cursor that can change what a name means —
+  DDL, ATTACH / DETACH, LOAD, a PRAGMA, an unclassified SET, a COMMIT or ROLLBACK
+  (not a BEGIN), `register` / `unregister`, `create_function` /
+  `remove_function`, `load_extension` — moves the family's catalog generation,
+  before it runs and again once it has run; every member drops its decisions and
+  its function catalog before its next decision (`_ensure_catalog`), and the
+  connection that ran it drops them at once. A write by a connection the wrapper
+  did not open to a database FILE moves the file or its write-ahead log, which
+  the §5.9 check sees before every rewritten statement: it drops every set and
+  moves the generation. INSERT / UPDATE / DELETE / COPY drop the sets as before
+  but leave the catalog alone.
+- *Not detected*: DDL through a connection the wrapper did not open on an
+  in-memory database, or through `con._raw` — the §0 requirement (every
+  connection to the database in the process is opened through the wrapper)
+  covers both; a DuckDB relation's own `create_view` / `insert_into`, which bypass
+  the wrapper's statement path altogether.
+
+**Cost.** One round trip per statement that runs on the device, of the settings
+its decision depends on — at least four values (`search_path`, the database,
+`preserve_identifier_case`, `max_expression_depth`), plus the orders, collation and division settings the
+statement's own text needs and the lane settings its lanes follow; nothing for a
+statement that ends on DuckDB, for making a cursor, for a fresh cursor's
+statement the family has declined, or for a sibling's statement that never
+reaches a decision. A new decision reads the few values it depends on instead of
+all eighteen. Re-reading the function catalog after a catalog change is one
+`duckdb_functions()` scan, 6–9 ms, paid by the next statement on each member that
+judges a lane. The read is DuckDB evaluating `current_setting()`: 0.05 ms for the
+round trip and ~0.01 ms a value on 2.0.1 (3 values 0.09 ms, 17 values 0.27 ms,
+quiet machine), the same within noise as a PREPAREd read or the same comparisons
+written into the rewritten statement's own guard (tried: 0.07 / 0.26 ms more on
+2.0.1; free on 1.5.6, which re-binds a prepared statement when a setting moves).
+Measured by the performance gate (`scripts/perf_gate.py --quick`, DuckDB 2.0.1,
+provisional: load 3.2 and 11 of 89 statements measured while other work ran)
+against pip 0.7.5: five rewritten TPC-H SF1 statements (Q4, Q5, Q8, Q12 through
+`execute()`, Q22 through `sql()`) are slower by 0.35–0.5 ms (1.11–1.17×), and 21
+statements by 0.2–0.5 ms in a noisier run (load 4.2), which is this read; a variant that trusts the values the wrapper has SEEN — re-reading
+only after a SET through a wrapper cursor or a family generation move, and
+preparing user text again with every plan dropped on any such SET — had none
+slower than 0.7.5 in the same run. It was not taken: it answers wrongly after a
+setting moved through a connection the wrapper did not open or through
+`con._raw` (the review's raw-cursor and `con._raw` forms), which the read exists
+to catch; taking it means extending the §0 requirement (every connection
+through the wrapper) from writes to settings, which is the owner's decision.
+
+**Not covered.** A setting moved by another connection between the read and the
+statement's execution is the same window the foreign-write snapshot (§5.9) has;
+a relation from `sql()` that is read later than the call that built it widens
+it to the caller's first fetch. Lanes built under a lane-settings value nobody
+uses any more stay resident until the memory budget evicts them. A decision
+DECLINED under a setting stays declined after the setting is put back by a
+connection the family does not see, until the family next sees a `SET`, a write
+or DDL — the answer is DuckDB's either way, so this costs speed only. A catalog
+move drops every member's measured verdicts with its decisions, so a template
+measured slower runs on the device up to three more times before it is measured
+again.
 
 ## 6. The rewrite (piece D)
 
