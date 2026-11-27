@@ -7709,6 +7709,95 @@ polars (not installed), Python 3.9–3.12 (every venv is 3.13; before 3.13
 `f_locals` is a snapshot dict rather than a proxy, which this layer reads the
 same way DuckDB does), and Windows paths.
 
+## 2026-11-27 — The user's connection is the user's: what the wrapper runs around a statement
+
+An independent review found four defects with one cause: the wrapper ran its
+own queries on the user's DuckDB connection, which holds one result.
+**(A)** After the user's statement `_after` re-read the settings and the
+watched files there, so `PRAGMA table_info('t')` on 2.0.x came back as an
+empty result with one column `path`, and any string whose earlier statement
+was a `SET` / `SET VARIABLE` / `USE` / `ATTACH` / `LOAD` (`SET default_order =
+'desc'; SELECT 42 AS x`) returned no rows on every version; through a cursor it
+was the settings row. A DDL's catalog bump DEALLOCATEd plans there as well.
+**(B)** Before the statement, routing (`extract_statements` is NOT the culprit
+— it parses and runs nothing; the settings read, the catalog read, the
+DESCRIBEs, `gpu_invalidate` were) replaced a result the user was still
+fetching: `execute(…); fetchone(); sql(agg); fetchone()` gave None where DuckDB
+gives the next row, and on 2.0 `sql()` succeeded where DuckDB raises
+`ResourceInUseException`. `register` and `create_function` did the same through
+`gpu_invalidate`. **(C)** Every write paid a `gpu_invalidate` round trip on the
+connection (~80 µs, single-row INSERT 178 µs against 92 native). **(D)** With
+`PRAGMA enable_profiling` the helper queries were profiled as the user's.
+
+Measured first, to know what "native" is (1.5.6, 2.0.0, 2.0.1; scripts in the
+scratch tree): what each of 13 second calls does to a result being read after
+9 first calls; per statement type, whether a relation executed between the
+statement and its fetch keeps its rows and description (INSERT … CALL keep them
+on both; SELECT, SHOW, DESCRIBE, SUMMARIZE, PIVOT, UNPIVOT, a multi-statement
+string ending in a query stream on both; PRAGMA, EXPLAIN, EXECUTE stream on
+1.5.6 only); that a relation executed on the connection keeps a materialised
+result and every result's description, raises `ResourceInUseException` on 2.0
+beside a streaming result not read to its end, and on 1.5.6 drops a streaming
+result nothing was fetched from (and keeps one that was started); that a bind,
+parameter or conversion error of the next `execute()` drops the result on
+every version while a parse error keeps it on 2.0; that `PRAGMA
+enable_profiling` is per connection (`SET GLOBAL enable_profiling` is refused)
+and prints its tree to file descriptor 2, so side cursors are not profiled;
+that query logging records every connection of the database, side cursors
+included, and `FROM enable_logging()` turns it on as `CALL` does; that a
+relation's description does not execute it (a `nextval` helper ran once).
+
+The rule and how it is kept (docs/TRANSPARENT_DESIGN.md §3.3, "What runs on
+the user's connection", with the inventory of every query the wrapper issues):
+nothing after the user's statement — the settings, the watched-file list and
+owed DEALLOCATEs are marks done at the start of the next statement that needs
+them; before it in `execute()`, only once the text is known to parse; in
+`sql()`, every helper runs as a relation (`_QuietConn`), and a streaming result
+not read to its end hands the statement to DuckDB untouched (`pending`: up
+front on the `_r_fresh` mark, or when 2.0 refuses the first helper, raised as
+`_ResultPending` along the interrupt path); the extension's registry calls on
+side cursors, `gpu_invalidate('gpudb:v1')` only when something can be resident
+in the process (`_DEVICE`); nothing on the connection inside a transaction;
+nothing while profiling or logging the wrapper has seen turned on is on
+(`observed`). A DML statement after which no member of the family has learnt
+anything skips the Python half of the invalidation too (`_learn_seq`). The
+shell's `recover` now reads the healed `execute()` to its end before it renders
+`sql()` — it relied on the wrapper discarding that result — and so did
+`scripts/tpch_coverage.py` (`fetchone()` of `gpu_build_info()` on `con._raw`
+left a result open, and `--path sql` on 2.0.1 then raised
+`ResourceInUseException` exactly as plain DuckDB does); both read to the end now.
+
+**Measured.** `test_wrapper.users_connection_checks` (55 statement kinds ×
+connection / cursor / `sql()` × the shipped defaults and every shape routed;
+7 first calls × 9 second calls on a result being read; profiling counted on
+file descriptor 2; `duckdb_logs`; queries counted inside a transaction and in a
+DML loop; a write against a relation built before it, three rounds; an
+interrupt during the deferred settings read) fails 10 checks on 76e7e4f on
+2.0.1, 2.0.0 and 1.5.6 and passes on the fix. One existing check changed: the
+`sql()` fallback fixture failed "the next `sql()`", which is now the
+wrapper's first relation-run helper; it fails the next rewritten statement
+(the one carrying `gpu_assert_rows`), which is what it meant. Profiles printed
+for five statements with `PRAGMA enable_profiling`: native 4, 0.7.5 34, fix 4
+(1.5.6, 2.0.0, 2.0.1). Cost (2.0.1, interleaved, minimum of 3 processes × 7
+repetitions, load 4–5; µs per statement, native / 76e7e4f / fix / 0.7.5):
+`SELECT 42` 59 / 62 / 61 / 62; single-row INSERT 93 / 199 / 103 / 197; UPDATE
+125 / 214 / 138 / 207; DELETE 94 / 200 / 104 / 186; BEGIN + COMMIT 31 / 128 /
+43 / 118; a 10,000-statement insert loop 101 / 200 / 109 / 187 per statement;
+executemany of 1,000 rows 54.0 / 55.7 / 54.4 / 52.5 ms; a resident GROUP BY
+(4M rows, 200K groups) 87.3 native, 80.6 / 80.7 / 80.4 ms through `execute()`
+and 80.5 / 79.8 / 79.0 through `sql()`. 1.5.6 (load 6–10) says the same. What
+a write still costs over native (8–14 µs) is the classification, the
+statement bracket the residency worker needs and the caller-frame call, all
+Python. Suites: all four on 2.0.1, 2.0.0, 1.5.6 and `test_wrapper` in both
+DataFrame venvs pass (load 4–7). Quick gate: 2.0.1 0 NEW (4 known-open, the
+relation re-read); 2.0.0 6 NEW, all `SELECT DISTINCT k AS "K" … ORDER BY k`
+whose output name DuckDB 2.0.0 spells `K` where the rewritten statement
+spells `k` — the same 6 on 76e7e4f, not this change (open). Interrupt mode 0
+swallowed, 0 lasting on both. Routes against 76e7e4f: TPC-H SF1 (both paths,
+with and without thresholds) 16 / 19 of 22 on 2.0.1 and 17 / 20 on 1.5.6,
+identical query by query; the ORDER BY name and WHERE-literal lists 474 of 540
+and 57 rewritten, identical, on both versions.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:

@@ -537,6 +537,95 @@ as long as the resident sets stand, which makes it one device pass per data
 version rather than one per call. §2 has the invalidation rules and the
 measurements.
 
+**What runs on the user's connection.** The user's connection is the user's.
+A DuckDB connection holds one result — the last statement's, which the user
+reads with `fetchone` / `fetchmany` / `fetchall` / `df` / `arrow` and inspects
+with `description` and `rowcount` — and anything executed there replaces it. It
+also carries the session's profiling (`PRAGMA enable_profiling` is per
+connection: measured, `SET GLOBAL enable_profiling` is refused), its
+transaction, and its `query_progress` / `last_profiling_output`; query logging
+(`duckdb_logs`) is the database's and records every connection. So:
+
+1. **Nothing runs on the user's connection after the user's statement.** What
+   a statement makes necessary is MARKED in Python and done at the start of the
+   next statement that needs it: the settings after a `SET` / `USE` / `SET
+   VARIABLE` / `ATTACH` / `LOAD` / a relation's write (`_settings_dirty`, read by
+   `_ensure_settings` when a statement reaches a decision); the list of watched
+   files after the same (`_files_dirty`, read by `_refresh_watched` when a
+   statement is about to look for a foreign write — a file already watched keeps
+   its snapshot, so a write that lands in between is still seen); the plans to
+   `DEALLOCATE` (`_owed_deallocs`, dropped by the next `PREPARE`, or before the
+   next `execute()` that parses outside a transaction; a name is never reused, so
+   a plan waiting to be dropped is never executed). A statement that never
+   reaches a decision pays for none of them, and an interrupt during the read
+   leaves the mark for the statement after.
+2. **Nothing runs before it that could discard a result the user is still
+   reading.** `execute()`: the user's own statement replaces the result once
+   DuckDB parses it — measured on 1.5.6, 2.0.0 and 2.0.1, a bind error, a
+   parameter error and a conversion error all leave "No open result set" — so
+   the wrapper's queries run first, after the text is known to parse (a text 2.0
+   cannot parse leaves the result where it is; the fast path's catalog read
+   therefore waits for the split, which runs nothing). `sql()` / `query` /
+   `from_query`: native only binds a SELECT relation and leaves the result
+   alone, so while `sql()` routes, the wrapper's queries run as RELATIONS on the
+   user's connection (`_QuietConn`, `_raw` while `_QUIET.conn` is this
+   connection on this thread). A relation executed there keeps a materialised
+   result and the description of any result (measured on 1.5.6 and 2.0.1). What
+   it cannot keep is a result DuckDB is still streaming: 2.0 refuses
+   (`ResourceInUseException`, raised as `_ResultPending`, which travels the
+   interrupt path — every handler lets it through and nothing half-learned is
+   kept) and 1.5 silently drops one nothing was fetched from yet. In both cases
+   the statement goes to DuckDB untouched (`reason == "pending"`), so the caller
+   sees DuckDB's own behaviour — on 2.0 the `ResourceInUseException` native
+   raises. "Nothing fetched yet" is tracked in Python: `_r_fresh` is set by an
+   `execute()` whose last statement's type streams (everything but INSERT,
+   UPDATE, DELETE, CREATE, DROP, ALTER, SET, TRANSACTION, VACUUM, COPY, EXPORT,
+   ATTACH, DETACH, LOAD, PREPARE, CALL — measured per type on 1.5.6 and 2.0.1)
+   and cleared by any read of the result through the wrapper. So
+   `execute(q).fetchall()` then `sql(q2)`, and `execute("CREATE …")` then
+   `sql(q2)`, stay on the device.
+3. **The extension's registry is the process's, so what reads or changes only
+   it runs on a side cursor**: `gpu_invalidate` before a write
+   (`_device_invalidate`), `gpu_drop_resident` (`_release_sets`), the guards and
+   probes `sql()` and rule 1 already ran there, `memory()`. A side cursor is a
+   connection of its own: it holds no user result, is not profiled by the user's
+   `PRAGMA enable_profiling`, and has no part in the user's transaction.
+   `gpu_invalidate('gpudb:v1')` is skipped when nothing can be resident in the
+   process (`_DEVICE`: moved whenever a decision reaches residency, a set is put
+   back in the queue, or a statement names a `gpu_` function; settled by the
+   last call that succeeded). A write still drops every set before it runs, so a
+   relation built before it — which reads its set by name — no longer answers
+   from it, on every round (test_wrapper `users_connection_checks` §7).
+4. **Inside a transaction nothing of the wrapper's runs on the user's
+   connection**: nothing is rewritten there (§5.4), and a query that failed
+   there would abort the user's transaction. The fast path declines
+   `transaction` before its catalog read; the full path declined before any
+   query already.
+5. **While profiling or query logging is on, nothing of the wrapper's runs on
+   the user's connection** (`reason == "observed"`): both record what ran. The
+   wrapper knows they are on from the statements it sees — `PRAGMA
+   enable_profiling` / `disable_profiling`, `SET` / `RESET enable_profiling`,
+   `enable_logging()` / `disable_logging()` called or `FROM`-scanned, `SET` /
+   `RESET enable_logging`, and `config={"enable_logging": …}` at connect. What
+   remains visible is in KNOWN_ISSUES.md.
+
+The inventory — every query the wrapper itself issues, where, and when:
+
+| Where (connection.py unless named) | SQL | Connection | When | Session state it reads |
+|---|---|---|---|---|
+| `connect`, `_known_settings`, `_refresh_settings`, `_probe_extension`, `_missing_functions`, `_watched_files` | `LOAD`, `current_setting(…)` per name, the settings row, `gpu_build_info()`, `gpu_rewrite_ast` / `gpu_avg_decimal` probes, `duckdb_functions()`, `duckdb_databases()` | user's | at connect, before the user holds the connection | settings |
+| `_classify.split` (`_split_of`) | `extract_statements` — a parse; runs nothing, keeps the result (measured) | user's | before, every uncached text | parser options |
+| `_refresh_big_tables`, `_views.ViewCatalog` | `duckdb_tables()`, `current_database()`, `current_schema()`, `duckdb_views()` | user's (relations in `sql()`) | before, after a catalog change; not in a transaction or under a hold; after the split | current database / schema, the transaction's catalog |
+| `_read` (`_ensure_settings`, `_decide_now`, `_adopt`, `_check_settings`) | one row of `current_setting(…)` / `current_database()` | user's (relations in `sql()`) | before, once per statement that reaches a decision; the full row only when marked | session settings — why it cannot move |
+| `_refresh_watched` → `_watched_files` | `duckdb_databases()` | user's (relations in `sql()`) | before, when marked, on the statement that looks for a foreign write | — (the instance's) |
+| decision helpers: `_serialize`, `_deserialize`, `_check_bound`, `_bind_rules_once`, `_bind_literal_nodes`, `_constant_casts`, `_check_temporal_literals`, `_expr_type`, `_folded`, `_inline_views`, `_inline_ctes`, `_normalise_syntax`, `_normalise_aggs`, `_rewrite_nested`, `_decide_split`, `_decide_body`, `_function_ok`, `_subquery_feats`, `_is_unique`, `_column_range`, `_resolve.*`, `_consumer_rows`, `_views_unchanged` | `DESCRIBE`, `json_serialize_sql` / `json_deserialize_sql` / `json_serialize_plan`, casts, `count(*)`, min / max / distinct counts, `duckdb_functions()` / `duckdb_tables()` / `duckdb_columns()`, statistics, `gpu_rewrite_ast` | user's (relations in `sql()`) | before, a template's first sighting (and a literal variant's) | temp objects, search path, current database, variables, macros, settings |
+| `_rewrite_text` residency, `_store_upload`, `_extension_has_ready_set` | `gpu_store_columns()`, `gpu_residents()`, an eager upload's `gpu_upload_*` | user's (relations in `sql()`) | before, a statement whose set is not ready | settings the lanes are named after |
+| `_planned`, `_settle_deallocs` | `PREPARE gpudb_plan_N AS …`, owed `DEALLOCATE`s | user's, `execute()` only | before, a rewritten statement seen twice; owed drops before a parsed `execute()` outside a transaction | — (plans are the connection's) |
+| `_device_invalidate`, `_on_stale` | `gpu_invalidate(…)` | side cursor | before a write; skipped when nothing can be resident | — (the process's registry) |
+| `_release_sets` | `gpu_drop_resident(…)` | side cursor | where a decision is dropped, also after a DDL | — |
+| `_guard_now`, `_ties_guard`, `_probe_ms`, `_check_output_size`, `store_columns`, `memory`, `_device_allocated`, the residency worker | the guard `count(*)`, the tie pass, timing probes, `gpu_last_stats()`, `gpu_store_columns()`, `gpu_build_info()`, uploads | side cursor (worker: its own thread) | `sql()`: before the relation leaves; `execute()`: after the statement, off the user's connection; worker: when idle | settings via the upload's `SET SESSION` (§5.11) |
+| — | — | user's | after the user's statement | nothing runs |
+
 ### 3.4 What this removes from the plan
 No C++ extension API migration; `third_party/duckdb_capi/` and
 `duckdb_loadable.cpp` stay; the community `Makefile` stays on the C-API
@@ -1980,7 +2069,12 @@ as "the last call in this process".
 Four mechanisms, layered; every one is independent of the others.
 
 1. **Classification** (§5.2): any non-`SELECT` through the wrapper
-   invalidates every set on the database before it executes.
+   invalidates every set on the database before it executes. The extension's
+   half of it, `gpu_invalidate('gpudb:v1')`, runs on a side cursor (the user's
+   result is not touched, §3.3) and only when something can be resident in the
+   process; a DML statement after which no member of the family has decided or
+   read anything finds nothing to drop, and pays only the file snapshot and the
+   bounds sequence (`_learn_seq`).
 2. **Row-count check inside the rewritten statement — mandatory.** The
    wrapper only sees its own connection; writers through other connections
    in the same process are invisible to it. A C-API table function reads
@@ -2565,8 +2659,11 @@ So before every rewritten statement the wrapper stats the database files and
 their `.wal` (2–3 µs): a change since the last snapshot means some connection
 committed a write, every resident set is dropped and the statement runs native
 (`reason == "not_resident"`); the next statement rebuilds. The wrapper's own
-writes re-take the snapshot after they run, so they cost no second
-invalidation. Cursors of one connection share the snapshot.
+writes re-take the snapshot after they run (a `stat`, nothing on the
+connection), so they cost no second invalidation. Which files are watched is
+read again after a statement that can attach one, at the start of the next
+statement that looks for a foreign write (§3.3); a file already watched keeps
+the snapshot it had, so a write that lands in between is still seen. Cursors of one connection share the snapshot.
 
 Not covered by the file: an in-memory database, and a read-only connection
 watches nothing because nobody can write the file while it is open
@@ -2802,7 +2899,9 @@ settings, and each is made safe differently:
   measured verdict is re-timed at its next execution, since native's speed can
   move with threads or memory. A setting decisions carry (`_SETTINGS_READ`, its
   aliases `null_order` and `schema`, a `USE`) drops no resident set: when it has
-  run, the connection re-reads and drops the decisions whose values moved, and a
+  run, the connection marks its settings, and the next statement that reaches a
+  decision re-reads them and drops the decisions whose values moved — never the
+  statement that set them, whose result is the user's (§3.3) — and a
   SET other connections can see moves the family's generation, so each sibling
   does the same before its next decision. `TimeZone` / `Calendar` drop what the
   connection decided (no lane can hold a time-zone-aware value, so no set
