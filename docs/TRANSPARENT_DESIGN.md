@@ -424,6 +424,47 @@ raises too, that error is the user's own and surfaces unchanged. This is not
 a silent fallback: it is recorded, it is visible in `last_rewrite()`, and it
 retires the template.
 
+**Python objects named in FROM read as they do natively (2026-11-27).**
+DuckDB resolves a FROM name the catalog does not have against Python objects
+(a relation, a pandas DataFrame, an Arrow table, a numpy array — a
+"replacement scan"): it reads the locals, then the globals, of the Python
+frame that is current when its entry point is called, that frame alone, and
+only when such a name is met (measured on 1.5.6, 2.0.0 and 2.0.1; the frame's
+`f_locals` is read with `keys()` and item lookups, its `f_globals` as a dict,
+and its file and line are quoted in the "not suitable for replacement scans"
+error). Through the wrapper that frame was the wrapper's own, so
+`con.sql("SELECT sum(a) FROM rel")` raised `CatalogException` in every
+release, and a statement typed into the gpudb shell could bind a module of
+the wrapper's (`FROM json`). Every call that hands DuckDB the user's
+statement — `execute`, `sql` / `query` / `from_query`, `executemany`, their
+native fallbacks, and the relation methods the wrapper counts (§5.9) — now
+goes through `_as_caller`: it walks out to the first frame whose code is not
+in the gpudb package and evaluates the call from a code object whose globals
+are that frame's own dict and whose locals are a view that reads the
+frame's `f_locals` only when DuckDB asks, named after that frame's file and
+line. The call itself is the code object's one constant, a per-thread holder
+emptied when the call returns, so the frame offers DuckDB no name of the
+wrapper's. Lookup order, shadowing, the catalog's precedence over a variable,
+class bodies, comprehensions, generators, closures (a free variable is seen
+where the frame reads it, as natively), `exec` frames, module level, other
+threads, `functools.partial`, and a helper function one level up (whose
+caller's variables DuckDB does not see) all match native, as do both error
+texts. A statement that arrives through the gpudb shell has no Python caller
+and sees only `__builtins__`, which eval requires and through which DuckDB
+imports modules. The added cost is ~0.6 µs per call; no frame is cached, and
+the caller's locals are released by reference counting alone.
+
+The wrapper's own helper queries (DESCRIBE, the parse, statistics, uploads,
+probes) still run from its own frames and never bind a user's object. A
+statement whose FROM names a Python object therefore never resolves to a base
+table for the matcher; it declines, and DuckDB answers it from the caller's
+frame. `last_rewrite()` says `not_found` and names the table that did not
+bind, also for a nested statement whose outer FROM is the object. The rewritten
+text names only catalog tables and the extension's table functions, so a user
+variable called like anything in it (`gpudb_q`, a set name,
+`gpu_groupby_exact_resident`) is never read by it (51 such names bound as
+variables in the suite change nothing).
+
 **`execute()` and `sql()` take the same path.** `execute()` runs the
 statement; `sql()` hands back a *relation* that is read after the call has
 returned. Both go through one `_route`, one template cache, one set of
@@ -2511,6 +2552,10 @@ review found three that did not):
   once per process on the `DuckDBPyRelation` class (`_hook_relation_writes`),
   so a relation stays a real relation — `isinstance` and a replacement scan
   `FROM rel` still see one — and `query` with a single SELECT is not counted.
+  The wrapper is a Python function, which put a frame of its own between the
+  caller and DuckDB: `rel.query("z", "… FROM df")` stopped finding the
+  caller's `df` (introduced with the counting, found the same day); the
+  wrapped methods now call DuckDB from the caller's frame (§3.3).
   A relation does not say which connection made it, so the count is
   process-wide: a connection that sees it move drops its sets and decisions
   and reads its settings again before its next statement

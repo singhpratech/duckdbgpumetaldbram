@@ -2,7 +2,7 @@
 
 Status as of 2026-09-19, describing v0.7, with the open issues as of
 2026-11-27. Every row says which surface it belongs to. No known wrong answer
-is open; two statements DuckDB answers can raise through the wrapper (*Open
+is open; one statement DuckDB answers can raise through the wrapper (*Open
 issues*).
 
 Four surfaces, because a limit almost always belongs to exactly one of them:
@@ -42,18 +42,6 @@ is not shipped. The options, and what each costs:
 | c. One temporary view per `sql()` result, redefined to the original statement on every write the wrapper sees | every consumer (a relation binds the view again on each execution) | the views are visible to `duckdb_views()`, `information_schema` and `SHOW ALL TABLES` — those statements would answer differently from plain DuckDB — and a write the wrapper does not see still reaches the old definition |
 | d. Never rewrite through `sql()` | every consumer | every `sql()` caller, the `gpudb` shell included, loses the device |
 | e. The extension's resident table functions answer a missing set by running the original statement themselves | every consumer | C++: the original text as an argument of the rewritten statement, and a nested query inside a table function's initialisation |
-
-**2. A Python variable named in a statement passed through the wrapper is not
-found** (the transparent path, Python wrapper; found during the same review,
-present in every release with the wrapper). DuckDB's replacement scan looks
-for `df` in `SELECT * FROM df` only in the frame that called DuckDB, and
-through the wrapper that frame is the wrapper's own: `con.execute("SELECT *
-FROM df")` raises `CatalogException` for a DataFrame, an Arrow table or a
-relation that plain DuckDB reads. Registering the object (`con.register("df",
-df)`) works. DuckDB's `python_scan_all_frames` setting would make the name
-visible, but it searches every frame outward, so it also finds names plain
-DuckDB does not and would answer statements DuckDB rejects; a correct fix
-has to hand DuckDB the caller's frame, and needs its own measurement.
 
 ---
 

@@ -7102,6 +7102,79 @@ rows. No route was lost on any list; the declines that are new by design
 occur in them. Nothing here is CUDA's: every change is in the Python wrapper.
 x86 was not run (its `long double` paths are untouched by these changes).
 
+## 2026-11-27 — Python objects named in FROM, through the wrapper
+
+`rel = con.sql("SELECT * FROM range(3) t(a)"); con.sql("SELECT sum(a) FROM rel")`
+raised `CatalogException` through every published wheel with the wrapper,
+where DuckDB returns 3. DuckDB's replacement scan (its own C++, on 1.5.6,
+2.0.0 and 2.0.1 alike) calls `inspect.currentframe()` when it meets a FROM
+name the catalog lacks, and reads that frame's `f_locals` (`keys()`, then an
+item per key) and then its `f_globals`; with `python_scan_all_frames` off it
+reads no other frame. Through the wrapper the current frame was the
+wrapper's. Measured along the way: the catalog wins over a variable of the
+same name; locals win over globals; a lambda, a helper function and a
+non-referenced free variable each hide the outer variable natively; the
+"not suitable for replacement scans" error quotes the current frame's file
+and line; and DuckDB imports Python modules through the frame's
+`__builtins__` while binding (an empty `__builtins__` made it fail with
+"Required module 'collections.abc' failed to import").
+
+The fix (`connection._as_caller`) evaluates the native call from a frame
+built to read as the caller's: the caller's own globals dict, a view of its
+locals read only when DuckDB asks, and the caller's file and line on the code
+object (one cached code object per call site). The callable and its
+arguments are the code object's one constant — a per-thread holder emptied in
+`finally` — rather than names in the frame, so DuckDB is offered no name of the
+wrapper's. Two traps on the way. The first version compared each frame's
+`co_filename` with the normalised package path, and a package imported
+through `python/tests/..` keeps that spelling in `co_filename`: the wrapper's
+frames were taken for the caller's and the suite's new checks failed exactly
+as on the old tree. Every spelling is compared now. And the relation methods
+counted for unseen writes (§5.9, earlier today) were wrapped in a Python
+function, which hid the caller's frame from `rel.query("z", "… FROM df")`;
+they go through the same call now.
+
+Proved against plain DuckDB in the same process and frame shape, on 1.5.6
+and 2.0.1 (2.0.0 by the suite): 28 frame kinds and entry points (function
+locals, shadowing, catalog precedence, case, `sql` / `query` / `from_query`,
+cursors, `executemany`, `table` / `view`, relation `query` / `join`, a helper
+one level up, `functools.partial`, lambdas, closures, comprehensions,
+generators, class bodies, `exec` with and without locals, module level,
+another thread, missing and unsuitable names with their exact texts) and —
+in two venvs with pandas 3.1.1, pyarrow 26.0.1 and numpy 2.5.5 — a pandas
+DataFrame, a pyarrow Table, RecordBatch and dataset, a numpy array and a dict
+of numpy arrays through ten entry points each. polars was not available.
+The gpudb shell now offers no Python name but `__builtins__` (it used to
+bind the wrapper's `json` module). The layer costs ~0.6 µs per call against
+a direct call; a 50 MB local of the caller is released by reference counting
+alone after a return, a caught error and a propagated one.
+
+A statement whose FROM names a Python object never matches (the wrapper's
+DESCRIBE and parse run from its own frames, as they must), so it declines
+and DuckDB answers it; `last_rewrite()` now says `not_found` with the name
+that did not bind, where it said `error` ("the rewrite raised while
+deciding") or `shape`. The name resolver reads `duckdb_tables()` without the
+search path, so `FROM rs_bigx` with `rs_s2.rs_bigx` off the path was matched
+to that table until DESCRIBE — which binds like native — refused it; no wrong
+table can be used, but the probes before DESCRIBE read the other table.
+
+**Measured.** The suite's new section (`replacement_scan_checks`) fails 4
+checks on df6a25c in the bare venvs and 10 with pandas, pyarrow and numpy
+installed; it passes on the fix. A Python UDF in a lane, swapped on the same
+handle and under a sibling cursor, and one with side effects, give native's
+rows on both trees (first run end to end today, now a numpy-gated check).
+`test_wrapper`, `test_shell`, `test_residency_policy` and `test_ast_compat`
+pass on 2.0.1, 2.0.0 and 1.5.6 (load 4–9 on the shared machine), and the full
+`test_wrapper` passes in both DataFrame venvs on the fix and on df6a25c —
+nothing fails there that passes in the bare venvs. The quick gate on 2.0.1:
+the same 8 NEW as before (interrupt 4, the relation re-read 4), known-open 19.
+Routes against df6a25c on 2.0.1 and 1.5.6: identical on every list (the
+WHERE-literal routes, the ORDER BY name lists 402 of 459, the matrix 18,196
+of 27,040, TPC-H SF1 19 / 19 / 16 and 20 / 20 / 17 of 22). Unproven here:
+polars (not installed), Python 3.9–3.12 (every venv is 3.13; before 3.13
+`f_locals` is a snapshot dict rather than a proxy, which this layer reads the
+same way DuckDB does), and Windows paths.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:
