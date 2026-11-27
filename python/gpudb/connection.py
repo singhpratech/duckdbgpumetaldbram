@@ -2888,8 +2888,8 @@ class Connection:
                         holder = holder[k]
                     holder[path[-1]] = node
                 final = self._deserialize(json.dumps(tree))
-                want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
-                have = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + final).fetchall()]
+                want = self._describe(sql)
+                have = self._describe(final)
                 if want != have:
                     raise ValueError(f"names / types changed: {want} -> {have}")
             except Exception as e:
@@ -2950,11 +2950,11 @@ class Connection:
                                               {_rewrite.ident_fold(c) for c in ident.columns})
                         return seen_cols[key]
                     if _flatten.fold(tree, columns_of=columns_of) is not None:     # cheap structural test first
-                        want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql_v).fetchall()]
+                        want = self._describe(sql_v)
                         folded = _flatten.fold(tree, [w[0] for w in want], columns_of)
                     if folded is not None:
                         cand = self._deserialize(folded)
-                        have = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + cand).fetchall()]
+                        have = self._describe(cand)
                         if want == have:
                             flat = cand
                         else:
@@ -2986,12 +2986,12 @@ class Connection:
         if not named:
             return sql
         try:
-            want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
+            want = self._describe(sql)
             out = _views.inline(self._serialize(sql), vc, self._serialize, [w[0] for w in want])
             if out is None:
                 return sql
             cand = self._deserialize(out)
-            have = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + cand).fetchall()]
+            have = self._describe(cand)
             if want == have:
                 # remembered so a redefinition of any of these views (from any connection) is noticed
                 self._flat_views[sql] = {v: vc.views[v][0] for v in named}
@@ -3018,12 +3018,12 @@ class Connection:
             blocked = _ctes.materialized_names(sql)
             if _ctes.inline(tree, self._function_ok, blocked) is None:   # cheap structural test first
                 return sql
-            want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
+            want = self._describe(sql)
             out = _ctes.inline(tree, self._function_ok, blocked, [w[0] for w in want])
             if out is None:
                 return sql
             cand = self._deserialize(out)
-            have = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + cand).fetchall()]
+            have = self._describe(cand)
             if want == have:
                 return cand
             self._log(f"CTEs: names / types changed ({want} -> {have}); left as written")
@@ -3059,12 +3059,12 @@ class Connection:
         if not self._SYNTAX_RE.search(sql):
             return sql
         try:
-            want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
+            want = self._describe(sql)
             out = _syntax.normalise(self._serialize(sql), [w[0] for w in want])
             if out is None:
                 return sql
             cand = self._deserialize(out)
-            have = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + cand).fetchall()]
+            have = self._describe(cand)
             if want == have:
                 return cand
             self._log(f"syntax: names / types changed ({want} -> {have}); left as written")
@@ -3099,7 +3099,7 @@ class Connection:
         if not self._AGG_SPELLING_RE.search(sql):
             return sql
         try:
-            want = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
+            want = self._describe(sql)
             # a FILTER becomes a CASE only where the CASE cannot hide an error
             # DuckDB raises (_aggs.filters_cannot_raise, on the bound plan)
             filters_ok = True
@@ -3111,7 +3111,7 @@ class Connection:
             if out is None:
                 return sql
             cand = self._deserialize(out)
-            have = [(r[0], r[1]) for r in self._raw.execute("DESCRIBE " + cand).fetchall()]
+            have = self._describe(cand)
             if want == have:
                 return cand
             self._log(f"aggregate spelling: names / types changed ({want} -> {have}); left as written")
@@ -3718,6 +3718,31 @@ class Connection:
                 cache.clear()
             cache[sql] = out
         return out
+
+    def _describe(self, sql: str) -> List[Tuple[str, str]]:
+        """(name, type) of each column `sql` returns, as executing it names
+        them: read off the bound relation, which is not run. Not DESCRIBE:
+        DuckDB 2.0.0's DESCRIBE names the column of a `SELECT DISTINCT` (or
+        `DISTINCT ON`) whose alias differs from its column only in case after
+        the column (`kc` for `DISTINCT kc AS "KC"`), and the same for `*
+        RENAME` and for a subquery or CTE around such a SELECT, while the
+        statement itself returns the alias — and every name the wrapper pins
+        came from here (measured over 798 generated statements: 37 differ on
+        2.0.0, none on 2.0.1 or 1.5.6; the relation's names match execution on
+        all three, and its type text matches DESCRIBE's for every type tried)."""
+        # `sql()` binds a SELECT without running it, but RUNS every other kind of
+        # statement at once, and every statement but the last of a multi-statement
+        # text: only one SELECT may reach it. (A PIVOT is a CREATE TYPE and a SELECT
+        # on 1.5.6 and MULTI on 2.0; CREATE TABLE AS, INSERT ... SELECT, COPY and
+        # EXPLAIN are their own kinds — measured with extract_statements on 1.5.6,
+        # 2.0.0 and 2.0.1.) It is not run through `_as_caller`: a name the
+        # statement reads must not bind to a Python object here.
+        stmts = self._raw.extract_statements(sql)
+        if len(stmts) != 1 or stmts[0].type != duckdb.StatementType.SELECT:
+            raise _rewrite.Decline("shape", "only a single SELECT is described "
+                                            f"({', '.join(str(x.type).split('.')[-1] for x in stmts)})")
+        rel = self._raw.sql(sql)
+        return list(zip(rel.columns, [str(t) for t in rel.types]))
 
     def _serialize(self, sql: str) -> str:
         # one tree shape for every reader: DuckDB 2.0's is converted to the
@@ -4567,7 +4592,7 @@ class Connection:
         """§4.11: answer the GROUP BY on the device and let DuckDB evaluate
         the expressions over its aggregates (and a compound HAVING) on top."""
         try:
-            names = [r[0] for r in self._raw.execute("DESCRIBE " + sql).fetchall()]
+            names = [r[0] for r in self._describe(sql)]
             tmpl = json.loads(self._serialize(f"SELECT 1 FROM {_split.PLACEHOLDER}"))
             tree = self._serialize(sql)
             parts = _split.split(tree, names, tmpl)                       # §4.11 / §4.12
@@ -4923,8 +4948,7 @@ class Connection:
             if why:                          # §4.23: names the rule that admitted it
                 self._inner_admit = (self._inner_admit + "; " + why) if self._inner_admit else why
         try:
-            described = self._raw.execute("DESCRIBE " + sql).fetchall()
-            _rewrite.apply_describe(plan, [(r[0], r[1]) for r in described])
+            _rewrite.apply_describe(plan, self._describe(sql))
         except _rewrite.Decline as e:
             return Decision(False, e.reason, why=e.detail or "")
         except Exception as e:

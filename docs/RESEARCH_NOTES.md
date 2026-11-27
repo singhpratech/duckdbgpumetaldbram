@@ -7709,6 +7709,125 @@ polars (not installed), Python 3.9–3.12 (every venv is 3.13; before 3.13
 `f_locals` is a snapshot dict rather than a proxy, which this layer reads the
 same way DuckDB does), and Windows paths.
 
+## 2026-11-27 — Output names on DuckDB 2.0.0: DESCRIBE is not the statement
+
+The first full correctness gate on DuckDB 2.0.0 found 17 statements of one
+form returning the wrong column NAME: `SELECT DISTINCT kc AS "KC" FROM ft …
+ORDER BY kc` came back as `kc` through gpudb on 2.0.0, `KC` natively and on
+2.0.1 / 1.5.6 through gpudb. The wrapper's text was not the cause; DuckDB
+2.0.0 is. Its `DESCRIBE` of a `SELECT DISTINCT` / `DISTINCT ON` whose alias
+differs from its column only in case names the column after the column,
+while executing the statement — or binding it as a relation — names it after
+the alias; the same holds for `* RENAME (kc AS "KC")` and for a subquery or
+CTE around such a SELECT. A generated set of 798 statements (aliases quoted
+and unquoted, case variants of a column, of another alias, of a table, É/é,
+names needing quotes, duplicates, unaliased aggregates spelled in other case
+or spacing, `*` / `EXCLUDE` / `REPLACE` / `RENAME` / `COLUMNS`, GROUP BY ALL /
+ORDER BY ALL, DISTINCT / DISTINCT ON, top-k, joins, subqueries, CTEs) has 37
+where DESCRIBE disagrees with execution on 2.0.0 and none on 2.0.1 or 1.5.6;
+a relation's `columns` agree with execution on all three, and its type text
+equals DESCRIBE's for every type tried. The wrapper pinned output names from
+DESCRIBE in twelve places, so `Connection._describe` now reads them off the
+bound relation instead. Through the wrapper, a matrix of names, types and
+rows over those forms, through `execute()` and `sql()`, two literals each:
+104 wrong names on 2.0.0 before, 0 after, 0 on 2.0.1 and 1.5.6 either way;
+no route moved (rewritten 4513 → 4616 on 2.0.0 is the wrong-named statements
+now counted as right). Under the shipped defaults (background residency,
+thresholds on, 5M rows) the published 0.7.5 wrapper returns `k512` for
+`SELECT DISTINCT k512 AS "K512", kc …` and `c_s` for `SELECT DISTINCT c_s AS
+"C_S" …` once their sets are resident; the few-group forms are declined there
+by the thresholds.
+
+The same gate run had two lazy-mode statements over the INTERVAL column
+`c_iv` that differ on 2.0.0 and not on 2.0.1. Replayed three times each with
+the wrapper of the gate run and with this one: the statement is declined
+(DuckDB answers both sides) and the DIFF comes and goes on 2.0.0. The gate's
+data holds `INTERVAL 1 MONTH` and `INTERVAL 30 DAY`, which DuckDB compares as
+equal; a GROUP BY puts them in one group and prints whichever spelling
+arrived first (natively, over 12 runs of one statement: 1.5.6 printed each
+spelling 6 times, 2.0.0 always `30 days`, 2.0.1 always `1 month`). It is
+DuckDB disagreeing with itself — the INTERVAL counterpart of `0.0` / `-0.0`
+— not the wrapper.
+
+Also seen: under DuckDB 2.0.0 every process that used gpudb prints
+nanobind's "leaked instances" report at interpreter exit, the published
+wrapper's included; it is not new here and was not pursued.
+
+**Measured.** The suite's new section (`output_name_checks`, 696 executions
+of names, types and rows against native) fails on 238fcbf with DuckDB 2.0.0
+(104 of 696 differ) and passes on 2.0.1 and 1.5.6 there; with the fix it
+passes on all three. Every suite passes on 2.0.1, 2.0.0 and 1.5.6, and
+`test_wrapper` in both DataFrame venvs (load 2–4). The quick gate on 2.0.1
+fails the same 27 statements as before (the interrupt family, the relation
+re-read, and the settings-across-handles area, which that worktree's baseline
+now lists as new); on 2.0.0 with the snapshot gate the fix fails exactly
+those 27 and 238fcbf six more, every one a `SELECT DISTINCT <col> AS
+"<COL>"` returning the column's name. Routes against 238fcbf on 2.0.1, 1.5.6
+and 2.0.0: identical on every list (TPC-H SF1 19 / 19 / 16, 20 / 20 / 17 and
+19 / 19 / 16 of 22).
+
+## 2026-11-27 — The review fixes on the combined tree; fewer settings read; a statement Q12 is not
+
+**Merging the review fixes onto the settings work.** Two collisions needed
+more than a textual resolution. `duckdb.connect(':memory:name')` was declined on
+the connection and its cursors, but a cursor's cursor read the flag from its
+parent, which does not carry it, and rewrote statements on a database any
+connection in the process can write — it reads the root now (a test fails
+without it). And the parse the cache key and the folds keep per exact text is
+DuckDB's parse under the settings in force: on 2.0.1 `integer_division` turns
+`/` into `//` and `preserve_identifier_case` the names' case in
+`json_serialize_sql` (1.5.6 parses the same), so both caches go when the
+settings move. A SET through `from_query` (now `sql()`), through a relation's
+`query()` (the relation-write count) or behind the wrapper's back (the
+per-statement check) reaches the next statement's answer, on the connection
+and on a cursor.
+
+**Names read off the bound statement, and only for a SELECT.** `sql()` binds a
+SELECT without running it but runs every other kind of statement at once, and
+every statement but the last of a multi-statement text, so `_describe` now
+accepts exactly one statement of type SELECT (by `extract_statements`: a PIVOT
+is a CREATE TYPE and a SELECT on 1.5.6 and MULTI on 2.0; CTAS, INSERT … SELECT,
+COPY and EXPLAIN are their own kinds). It is not run through the caller's frame,
+and every call site lets an interrupt through.
+
+**What a decision reads.** Each name costs 13–15 µs to bind on 2.0.1 (about 6 on
+1.5.6), so a decision now reads only names that can move its answer or its
+binding: `old_implicit_casting` only where a string is (it governs implicit
+casts to and from VARCHAR and nothing else), `ieee_floating_point_ops` alone for
+a floating-point value and the two other division settings only where something
+divides (avg follows none of the three: measured over DOUBLE with inf / NaN,
+DECIMAL, BIGINT and HUGEINT), `scalar_subquery_error_on_multiple_rows` only for
+a scalar subquery that can return two rows (not EXISTS / IN, not an ungrouped
+aggregate, read off DuckDB's parse), `order_by_non_integer_literal` only where
+an ORDER BY is. Q4 reads 9 names where it read 11, Q5 8 (9), Q17 9 (12), Q22 10
+(14). Moving each dropped name, through the wrapper and behind it, changes no
+answer of a statement that no longer reads it.
+
+**Q12 is not a route flip.** In isolation — 0.7.5, this tree and native
+interleaved in one process, and five fresh processes each — every execution of
+both wrappers took the same route (a key join materialised on the device), warm
+at 1.8–2.1 ms against native's 4.8–5.1. The 6 ms mode of the speed gate is the
+machine: with a 0.4 s pause between rounds every side slows (native 15 ms,
+0.7.5 7.0, this tree 9.3), most for the first statement after the pause, and
+this tree's settings read is the part that grows — 0.22 ms warm, 1.2 ms after a
+pause (median) — so it lands in the slow mode twice as often as 0.7.5 does
+(230 against 110 of 390). The settings read is the cost; nothing picks a slower
+route.
+
+**The gate.** An ORDER BY name in parentheses, in an expression or qualified,
+that the table also has as a column no output is, is judged under either
+reading rather than by spelling; ties cut by a LIMIT may be any rows of the
+tie. Values DuckDB holds equal but prints differently — a zero's sign, a NaN's
+sign, `1 month` and `30 days`, a string's case under NOCASE — are compared by
+DuckDB's equality only in a group's representative (a grouped column, a
+DISTINCT output, a min / max / any_value / first / last / arg_min / arg_max /
+mode result, read off DuckDB's parse) and exactly everywhere else, which ends
+the folding of every zero's sign the typed comparison used to do. INTERVAL
+equality differs by version (`1 month -1 day` = `29 days` on 2.x, not on
+1.5.6); the normaliser read off DuckDB's own text agrees with DuckDB's `=` on
+620 random pairs on each of 1.5.6, 2.0.0 and 2.0.1. The quick gate on 2.0.1
+with exact comparison elsewhere: 0 NEW.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:

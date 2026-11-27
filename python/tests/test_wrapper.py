@@ -2472,6 +2472,7 @@ def run():
     integration_checks()
     rule1_review_checks()
     replacement_scan_checks()
+    output_name_checks()
     overload_checks()
     rewrite_error_checks()
     budget_checks()
@@ -2488,7 +2489,50 @@ def run():
     cross_cursor_checks()
     merged_review_checks()
     settings_names_checks()
+    describe_checks()
     return report()
+
+
+def describe_checks():
+    """`_describe` reads names off a bound relation, and `sql()` RUNS any
+    statement that is not a single SELECT: nothing but one SELECT reaches it,
+    and a statement of any other kind through the wrapper runs exactly once."""
+    print("== describing only a SELECT")
+    c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    n = duckdb.connect()
+    setup = ("CREATE OR REPLACE TABLE dt AS SELECT (i % 7)::BIGINT AS k, (i % 100)::BIGINT AS v, "
+             "('p' || (i % 3)) AS s FROM range(50000) r(i); CREATE OR REPLACE TABLE dx (k BIGINT, t BIGINT)")
+    c.execute(setup)
+    n.execute(setup)
+    agg = "SELECT k, sum(v) AS t FROM dt GROUP BY k"
+    for _ in range(3):
+        c.execute(agg + " ORDER BY k").fetchall()
+    refused = []
+    for q in ["INSERT INTO dx " + agg, "CREATE OR REPLACE TABLE dy AS " + agg, "EXPLAIN " + agg,
+              "INSERT INTO dx VALUES (1, 1); " + agg, "PIVOT dt ON s USING sum(v)"]:
+        try:
+            c._describe(q)
+        except Exception as e:       # noqa: BLE001
+            refused.append(type(e).__name__ == "Decline")
+            continue
+        refused.append(False)
+    rows = c._raw.execute("SELECT count(*) FROM dx").fetchone()[0]
+    check(all(refused) and rows == 0,
+          f"describe: only a single SELECT is described, nothing else runs ({refused}, {rows} rows written)")
+    stmts = ["INSERT INTO dx " + agg, "CREATE OR REPLACE TABLE dy AS " + agg,
+             f"COPY ({agg}) TO '{os.devnull}' (FORMAT csv)", "INSERT INTO dx " + agg + " ORDER BY k",
+             "WITH w AS (" + agg + ") INSERT INTO dx SELECT * FROM w"]
+    for q in stmts:
+        c.execute(q)
+        n.execute(q)
+    c.execute("INSERT INTO dx VALUES (-1, -1); " + agg)
+    n.execute("INSERT INTO dx VALUES (-1, -1); " + agg)
+    same = [sorted(c._raw.execute(f"SELECT * FROM {t}").fetchall()) == sorted(n.execute(f"SELECT * FROM {t}").fetchall())
+            for t in ("dx", "dy")]
+    check(all(same), f"describe: INSERT ... SELECT, CTAS, COPY, a CTE around an INSERT and a multi-statement "
+                     f"text each run exactly once, as natively ({same})")
+    c.close()
+    n.close()
 
 
 def settings_names_checks():
@@ -7360,6 +7404,66 @@ CREATE TABLE e (k INTEGER, v BIGINT);"""
     A.close()
     ref.close()
 
+
+
+
+def output_name_checks():
+    """Every output column's NAME and type are native's. DuckDB 2.0.0's
+    DESCRIBE names the column of a `SELECT DISTINCT` (or `DISTINCT ON`) whose
+    alias differs from its column only in case after the column — `kc` for
+    `DISTINCT kc AS "KC"` — and the same for `* RENAME` and for a subquery or
+    CTE around such a SELECT, while the statement returns the alias. The
+    wrapper pinned its output names from DESCRIBE, so its rewritten statement
+    said `kc` where native says `KC`, on 2.0.0 only (Connection._describe).
+    Runs on every version: the names must be native's whatever DESCRIBE says."""
+    print("== output names: aliases that differ from their column only in case, and the rest")
+    setup = """
+CREATE TABLE onm AS SELECT (i % 2)::INTEGER kc, (i % 7)::INTEGER k7, (i % 5)::VARCHAR c_s, (i % 97)::BIGINT v,
+  DATE '2020-01-01' + (i % 4)::INTEGER dt, (i % 4)::INTEGER "Ké", (i % 11)::INTEGER w FROM range(20000) r(i);
+CREATE TABLE onm_d AS SELECT i::INTEGER id, (i % 3)::INTEGER g FROM range(7) r(i)"""
+    nat = duckdb.connect()
+    nat.execute(setup)
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    items = ['kc AS "KC"', 'kc AS KC', 'kc AS "Kc"', 'c_s AS "C_S"', '"Ké" AS "KÉ"', '"Ké" AS "ké"', 'dt AS "DT"',
+             'kc AS "KC", k7 AS "kc"', 'kc AS "K7", k7', 'kc', 'KC', 'kc AS "a b"']
+    forms = ['SELECT DISTINCT {i} FROM onm WHERE w > {lit} ORDER BY 1',
+             'SELECT DISTINCT {i} FROM onm WHERE w > {lit}',
+             'SELECT DISTINCT ON (kc) {i} FROM onm WHERE w > {lit} ORDER BY kc',
+             'SELECT {i}, count(*), SUM( v ) FROM onm WHERE w > {lit} GROUP BY ALL ORDER BY ALL',
+             'SELECT * FROM (SELECT DISTINCT {i} FROM onm WHERE w > {lit}) q',
+             'WITH q AS (SELECT DISTINCT {i} FROM onm WHERE w > {lit}) SELECT * FROM q',
+             'SELECT {i}, sum(v) FROM onm JOIN onm_d ON onm.k7 = onm_d.id WHERE w > {lit} GROUP BY ALL']
+    stmts = [f.replace("{i}", it) for f in forms for it in items] + [
+        'SELECT * RENAME (kc AS "KC") FROM (SELECT kc, sum(v) AS s FROM onm WHERE w > {lit} GROUP BY kc)',
+        'SELECT COUNT(*) AS "N", Sum(V) FROM onm WHERE w > {lit}',
+        'SELECT kc AS "KC", sum(v) AS s FROM onm WHERE w > {lit} GROUP BY kc ORDER BY s DESC LIMIT 1']
+
+    def res(c, q, path):
+        try:
+            if path == "sql":
+                r = c.sql(q)
+                return (list(zip(r.columns, map(str, r.types))), sorted(map(repr, r.fetchall())))
+            r = c.execute(q)
+            return ([(d[0], str(d[1])) for d in r.description], sorted(map(repr, r.fetchall())))
+        except duckdb.Error as e:
+            return ("err", type(e).__name__)
+    wrong, total, rewritten = [], 0, 0
+    for tmpl in stmts:
+        for lit in (3, 5):
+            q = tmpl.replace("{lit}", str(lit))
+            for path in ("execute", "sql"):
+                for _ in range(2):
+                    total += 1
+                    n, g = res(nat, q, path), res(con, q, path)
+                    rewritten += bool(con.last_rewrite()["rewritten"])
+                    if n != g:
+                        wrong.append((path, q, n[0], g[0]))
+    check(not wrong, f"output names: native's names and types on every form ({len(wrong)} of {total} differ: "
+                     f"{[(w[1][:60], [x[0] for x in w[2]] if isinstance(w[2], list) else w[2], [x[0] for x in w[3]] if isinstance(w[3], list) else w[3]) for w in wrong[:3]]})")
+    check(rewritten > total // 2, f"output names: and the device answers most of them ({rewritten} of {total})")
+    con.close()
+    nat.close()
 
 
 def _rs_out(x):

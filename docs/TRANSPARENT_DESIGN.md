@@ -660,9 +660,26 @@ across 1/2/8 threads and three insert orders, and equal to
 `sum::DOUBLE / count`), so the device computes it the same way from the
 two-limb sum and stays exact. Unaliased output names are DuckDB's
 (`sum(v)`, `count_star()`, `avg(v)`); the wrapper obtains names and types
-together from one `DESCRIBE <statement>` per template — bind only, no
-execution, 0.08 ms measured. The parity harness compares `typeof()` and
-the name of every output column (§9.2).
+together once per template from the statement's bound relation — bind
+only, no execution (`Connection._describe`). The parity harness compares
+`typeof()` and the name of every output column (§9.2).
+
+That source used to be `DESCRIBE <statement>`, and on DuckDB 2.0.0 DESCRIBE
+does not name a statement's columns as the statement itself does: for a
+`SELECT DISTINCT` (or `DISTINCT ON`) whose alias differs from its column only
+in case it gives the column's name (`kc` for `DISTINCT kc AS "KC"`, `c_s` for
+`AS "C_S"`, `Ké` for `"Ké" AS "ké"`), and the same for `* RENAME` and for a
+subquery or CTE around such a SELECT — 37 of 798 generated statements, none
+on 2.0.1 or 1.5.6. Every pass that pins output names (DISTINCT to GROUP BY,
+the FILTER spellings, the fold, views, CTEs, the split, the nested pass) and
+the outputs both renderers draw took the name from there, so a rewritten
+statement said `kc` where native says `KC`, on 2.0.0 only, through
+`execute()` and `sql()` and under the shipped defaults (found by the first
+full correctness gate on 2.0.0; present in pip 0.7.5). The bound relation's
+`columns` match the executed statement's names on all three versions, and its
+type text matches DESCRIBE's for every type tried (DECIMAL, the TIMESTAMP and
+TIME variants, INTERVAL, ENUM, UUID, BLOB, BIT, VARINT, JSON, LIST, ARRAY,
+STRUCT, MAP, UNION). No shape declines for it.
 
 ### 4.3 DECIMAL
 DuckDB stores `DECIMAL(p,s)` with `p ≤ 18` as an int64 scaled by `10^s`
