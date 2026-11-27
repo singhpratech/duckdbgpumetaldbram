@@ -47,7 +47,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 MODES = ["eager", "lazy", "background", "write-same", "write-sibling", "write-raw", "settings", "warm", "cursor",
-         "shipped", "review", "review-lazy", "write-read", "interrupt"]
+         "shipped", "review", "review-lazy", "write-read", "interrupt",
+         "r2-kinds", "r2-pending", "r2-rel-after", "r2-hostile", "r2-attached", "r2-unrelated"]
 # Statement counts per mode. `None` = every generated statement of the pool.
 BUDGETS = {
     "quick": dict(random=0, literal=600, lazy=250, background=60, write=60, settings_per=1, warm=150, cursor=60,
@@ -116,6 +117,23 @@ def build_tasks(args, stmts_mod, modes_mod):
         for j, st in enumerate(stmts_mod.generate_write_read(args.seed)):
             tasks += [("write-read:reread", "write_read", st, ("reread", j)),
                       ("write-read:from_query", "write_read", st, ("from_query", j))]
+    # the second review's areas (2026-11-27)
+    r2 = stmts_mod.generate_r2(args.seed)
+    if "r2-kinds" in want:
+        tasks += [("r2-kinds", "r2_kinds", st, None) for st in r2["kinds"]]
+    if "r2-pending" in want:
+        tasks += [("r2-pending", "r2_pending", st, None) for st in r2["pending"]]
+    if "r2-rel-after" in want:
+        for i, between in enumerate(stmts_mod.R2_BETWEEN):
+            for via in ("same", "cursor"):
+                tasks += [(f"r2-rel-after:{i}{via[0]}", "r2_rel_after", st, (between, via)) for st in r2["rel-after"]]
+    if "r2-hostile" in want:
+        tasks += [("r2-hostile", "basic", st, None) for st in r2["hostile"]]
+        tasks += [("r2-hostile-lazy", "basic", st, None) for st in r2["hostile"]]
+    if "r2-attached" in want:
+        tasks += [("r2-attached", "r2_attached", st, None) for st in r2["attached"]]
+    if "r2-unrelated" in want:
+        tasks += [("r2-unrelated", "r2_unrelated", st, None) for st in r2["unrelated"]]
     if "interrupt" in want:
         tasks += [("interrupt", "interrupt", st, None)
                   for st in sample(b["interrupt"], stmts_mod.generate_interrupt(args.seed), "interrupt")]
@@ -211,6 +229,8 @@ def main(argv=None) -> int:
                 engines[key] = M.Engine(gpudb, {}, data.big_setup_sql(args.seed, big_rows), args.cpu_reference)
             elif key == "background":
                 engines[key] = M.Engine(gpudb, M.BG_KW, base_setup, args.cpu_reference)
+            elif key in ("r2-hostile", "r2-hostile-lazy"):
+                engines[key] = M.Engine(gpudb, M.TEST_KW, base_setup + list(S.R2_HOSTILE_SETUP), args.cpu_reference)
             elif key.startswith("write"):     # write-same / -sibling / -raw / write-read
                 engines[key] = M.Engine(gpudb, M.TEST_KW, base_setup + data.write_setup_sql(), args.cpu_reference)
             else:
@@ -222,13 +242,14 @@ def main(argv=None) -> int:
     def proto(mode):
         group = mode.split(":")[0]
         if mode not in protos:
-            api = "sql" if group in ("lazy", "review-lazy") else "execute"
+            api = "sql" if group in ("lazy", "review-lazy", "r2-hostile-lazy") else "execute"
             # eager uploads on sight, but a set dropped by a write or a setting reports
             # not_resident for the execution that schedules its rebuild
             wait = {"background": 6.0, "shipped": 20.0, "settings": 0.3, "write-same": 0.3, "write-sibling": 0.3,
                     "write-raw": 0.3}.get(group, 0.0)
             tmap = {"ft": "fw", "vf": "vfw"} if group.startswith("write") else None
-            cls = M.ReviewProtocol if group in ("write-read", "interrupt") else M.Protocol
+            cls = (M.R2Protocol if group.startswith("r2-") else
+                   M.ReviewProtocol if group in ("write-read", "interrupt") else M.Protocol)
             protos[mode] = cls(mode, api, wait, tmap, nondet_check=not group.startswith(("write", "settings")),
                                verbose=args.verbose)
         return protos[mode]
@@ -254,6 +275,17 @@ def main(argv=None) -> int:
                 r = p.write(eng, st, par[0], par[1])
             elif kind == "write_read":
                 r = p.write_read(eng, st, par[0], par[1])
+            elif kind == "r2_kinds":
+                r = p.kinds(eng, st)
+            elif kind == "r2_pending":
+                r = p.pending(eng, st)
+            elif kind == "r2_rel_after":
+                r = p.rel_after(eng, st, par[0], par[1])
+            elif kind == "r2_unrelated":
+                r = p.unrelated(eng, st)
+            elif kind == "r2_attached":
+                import tempfile
+                r = p.attached(gpudb, st, tempfile.mkdtemp(prefix="gate_r2_"))
             elif kind == "interrupt":
                 r = p.interrupt(lambda: M.Engine(gpudb, M.TEST_KW, base_setup, args.cpu_reference), st)
             else:

@@ -74,7 +74,7 @@ def suspected_areas(res) -> List[str]:
     none of these is the interesting kind."""
     st, mode = res.st, res.mode
     tags = st.tags
-    if st.family.startswith("review:") or st.family == "interrupt":
+    if st.family.startswith(("review:", "r2:")) or st.family == "interrupt":
         return [st.family]                  # the review classes (2026-11-27) are their own areas
     bad = [r for r in res.runs if r["outcome"] in FAIL]
     text = " ".join(r.get("sql", "") for r in bad)

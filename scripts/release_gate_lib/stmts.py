@@ -916,3 +916,55 @@ def generate_interrupt(seed: int) -> List[Stmt]:
     return [Stmt(family="interrupt", tags={"form": "interrupt", "key": "-"}, template=t, lits=[(), ()],
                  positions=None, total=False, ordered="ORDER BY" in t,
                  limit_free=t.rsplit(" LIMIT", 1)[0] if " LIMIT" in t else None) for t in _INTERRUPT_STMTS]
+
+
+# ---- the second review's areas (2026-11-27) ------------------------------------------------------
+# statement kinds that are not a plain SELECT, compared by description, rows and
+# a following fetchone (r2:kinds)
+R2_KINDS = [
+    "PRAGMA version", "PRAGMA table_info('ft')", "SET threads = 4; SELECT 42 AS x", "SELECT 1 AS a; SELECT 2 AS b",
+    "SHOW TABLES", "DESCRIBE ft", "CALL pragma_version()", "SET VARIABLE gz = 7; SELECT getvariable('gz') AS g",
+    "CREATE TEMP TABLE IF NOT EXISTS r2tmp AS SELECT 1 AS a", "CHECKPOINT",
+    "SELECT k7, sum(v) FROM ft GROUP BY k7 ORDER BY k7; SELECT 3 AS c",
+]
+# a non-SELECT between a sql() relation's creation and its first read (r2:rel-after)
+R2_BETWEEN = [
+    "PRAGMA version", "CREATE TEMP TABLE IF NOT EXISTS r2x AS SELECT 1 AS a", "SET VARIABLE r2z = 1", "CHECKPOINT",
+    "CREATE OR REPLACE VIEW r2v AS SELECT 1 AS a", "CREATE OR REPLACE MACRO r2m(a) AS a + 1", "COMMENT ON TABLE ft IS 'x'",
+    "CREATE INDEX IF NOT EXISTS r2ix ON ft(k7)", "EXPLAIN SELECT 1", "SET default_order = 'desc'",
+    "CREATE TEMP TABLE IF NOT EXISTS ft AS SELECT 1 AS k7, 1::BIGINT AS v", "UPDATE ft SET v = v WHERE k7 = 1",
+]
+R2_REL = ["SELECT k7, count(*), sum(v) FROM ft GROUP BY k7 ORDER BY k7",
+          "SELECT c_s, count(*) FROM ft GROUP BY c_s ORDER BY c_s"]
+# tables and columns named like the wrapper's own markers (r2:hostile)
+R2_HOSTILE_SETUP = [
+    "CREATE OR REPLACE TABLE interrupt_log AS SELECT k7 AS k, v AS \"constant\", c_s AS s FROM ft",
+    "CREATE OR REPLACE TABLE \"GPUDB_STALE\" AS SELECT k7 AS k, v FROM ft",
+]
+R2_HOSTILE = [
+    ("SELECT k, sum(\"constant\") FROM interrupt_log GROUP BY k ORDER BY k", [0], True),
+    ("SELECT s, count(*) AS \"constant\" FROM interrupt_log GROUP BY s ORDER BY s", [0], True),
+    ("SELECT k, sum(v) AS \"GPUDB_STALE\" FROM \"GPUDB_STALE\" GROUP BY k ORDER BY k", [0], True),
+    ("SELECT count(*), sum(\"constant\") FROM interrupt_log WHERE \"constant\" > 3", None, True),
+]
+# attached databases (r2:attached): over `a2.t` in a file the gate attaches
+R2_ATTACHED = [("SELECT s, sum(v) FROM t GROUP BY s ORDER BY s", [0], True),
+               ("SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k", [0], True)]
+# statements that should stay on the device across an unrelated plain-duckdb relation write
+R2_UNRELATED = [("SELECT k7, sum(v) FROM ft GROUP BY k7 ORDER BY k7", [0], True)]
+
+
+def _r2(fam, t, pos=None, total=True, ordered=True):
+    return Stmt(family="r2:" + fam, tags={"form": "r2:" + fam, "key": "-"}, template=t,
+                lits=[(), ()], positions=pos, total=total, ordered=ordered)
+
+
+def generate_r2(seed: int) -> Dict[str, List[Stmt]]:
+    return {
+        "kinds": [_r2("kinds", t, ordered=False, total=False) for t in R2_KINDS],
+        "pending": [_r2("pending", t, [0]) for t in R2_REL],
+        "rel-after": [_r2("rel-after", t, [0]) for t in R2_REL],
+        "hostile": [_r2("hostile", t, pos, total) for t, pos, total in R2_HOSTILE],
+        "attached": [_r2("attached", t, pos, total) for t, pos, total in R2_ATTACHED],
+        "unrelated": [_r2("unrelated", t, pos, total) for t, pos, total in R2_UNRELATED],
+    }

@@ -167,7 +167,17 @@ clause holds a literal, one of which empties the join), `review-lazy` (those
 joins through `sql()`), `write-read` (a `sql()` relation read, written under and
 read again; a write through `from_query()`), `interrupt` (every helper query the
 wrapper makes while routing a statement interrupted in turn: the interrupt must
-reach the caller and leave no decline behind). Native mirrors the wrapper's handles, so a setting or a write reaches
+reach the caller and leave no decline behind). Six keep the second review's
+areas covered: `r2-kinds` (PRAGMA, multi-statement and other non-SELECT texts,
+compared by description, rows and a following fetchone), `r2-pending` (a result
+left pending by `execute()` across a `sql()` routed on the same connection),
+`r2-rel-after` (a `sql()` relation read once after each kind of non-SELECT, on
+the connection and on a cursor), `r2-hostile` (tables and columns named
+`interrupt_log`, `GPUDB_STALE`, `constant`, through `execute()` and `sql()`),
+`r2-attached` (a file ATTACHed and USEd, written by a plain connection of the
+same instance and then swapped for another file under the alias) and
+`r2-unrelated` (a relation write on another database must not cost the device).
+The fixed cost of a write is a speed question and belongs in the speed gate. Native mirrors the wrapper's handles, so a setting or a write reaches
 the expected answer exactly where plain DuckDB makes it reach.
 
 **Running it.**

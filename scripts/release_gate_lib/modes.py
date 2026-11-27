@@ -374,3 +374,155 @@ def _close(*hs):
             h.close()
         except Exception:           # noqa: BLE001
             pass
+
+
+
+class R2Protocol(ReviewProtocol):
+    """The second review's areas (2026-11-27): statement kinds, a pending result,
+    a relation read after a non-SELECT, hostile names, attached databases, and
+    an unrelated relation write."""
+
+    @staticmethod
+    def _desc_rows(h, sql):
+        try:
+            cur = h.execute(sql)
+            desc = [(d[0], str(d[1])) for d in (cur.description or [])]
+            rows = cur.fetchall() if cur.description else []
+            return Res("rows", rows, desc)
+        except duckdb.Error as e:
+            return Res("dberr", err=str(e).splitlines()[0] if str(e) else "", cls=type(e).__name__)
+        except Exception as e:      # noqa: BLE001
+            return Res("raise", err=str(e)[:300], cls=f"{type(e).__module__}.{type(e).__name__}")
+
+    @staticmethod
+    def _fetchone(h, sql):
+        try:
+            h.execute(sql)
+            return Res("rows", [h.fetchone()], [("first", "?")])
+        except duckdb.Error as e:
+            return Res("dberr", err=str(e).splitlines()[0] if str(e) else "", cls=type(e).__name__)
+        except Exception as e:      # noqa: BLE001
+            return Res("raise", err=str(e)[:300], cls=f"{type(e).__module__}.{type(e).__name__}")
+
+    def kinds(self, eng: Engine, st) -> StmtResult:
+        """A statement of any kind: its description, its rows, and the first row
+        of a second execution, as natively."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        self._manual(res, "rows", sql, self._desc_rows(eng.n, sql), self._desc_rows(eng.g, sql), _lr_of(eng.g))
+        if not sql.lstrip().upper().startswith(("CREATE", "CHECKPOINT")):
+            self._manual(res, "fetchone", sql, self._fetchone(eng.n, sql), self._fetchone(eng.g, sql), _lr_of(eng.g))
+        return res
+
+    def pending(self, eng: Engine, st) -> StmtResult:
+        """A result left pending by execute(), a statement routed (a sql()
+        relation built and read) on the same connection, then the pending
+        result read: as natively."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        self.one(res, "first", eng.g, eng.n, 0, cache=False)
+        outs = []
+        for h in (eng.n, eng.g):
+            try:
+                h.execute("SELECT * FROM range(5) r(i)")
+                rel = h.sql(sql)
+                a = rel.fetchall()
+                b = h.fetchall()
+                outs.append(Res("rows", [tuple(map(repr, a)), tuple(map(repr, b))], [("relation", "?"), ("pending", "?")]))
+            except duckdb.Error as e:
+                outs.append(Res("dberr", err=str(e).splitlines()[0], cls=type(e).__name__))
+            except Exception as e:  # noqa: BLE001
+                outs.append(Res("raise", err=str(e)[:300], cls=type(e).__name__))
+        self._manual(res, "pending", sql, outs[0], outs[1], _lr_of(eng.g))
+        return res
+
+    def rel_after(self, eng: Engine, st, between: str, via: str) -> StmtResult:
+        """A sql() relation built while a set answers, `between` run on the
+        connection or a cursor, the relation read once: as natively."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        self.one(res, "first", eng.g, eng.n, 0, cache=False)
+        nat, nrel = _fetch(eng.n, sql, "sql")
+        got, grel = _fetch(eng.g, sql, "sql")
+        try:
+            (eng.n if via == "same" else eng.n.cursor()).execute(between)
+        except duckdb.Error as e:
+            res.note = f"skipped: {e}"
+            return res
+        (eng.g if via == "same" else eng.g.cursor()).execute(between)
+        if nrel is not None and grel is not None:
+            self._manual(res, f"after:{between[:30]}", sql, _reread(nrel), _reread(grel), _lr_of(eng.g))
+        for h in (eng.n, eng.g):            # leave the engine as it was found
+            for undo in ("DROP TABLE IF EXISTS temp.ft", "RESET default_order"):
+                try:
+                    h.execute(undo)
+                except Exception:   # noqa: BLE001
+                    pass
+        return res
+
+    def unrelated(self, eng: Engine, st) -> StmtResult:
+        """A plain duckdb connection of ANOTHER database writes through a
+        relation: the statement stays on the device (coverage), and answers as
+        natively."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        self.one(res, "first", eng.g, eng.n, 0, cache=False)
+        before = bool(_lr_of(eng.g).get("rewritten"))
+        other = duckdb.connect()
+        try:
+            other.sql("SELECT 1 AS a").create("r2_unrelated")
+            other.sql("SELECT 2 AS a").insert_into("r2_unrelated")
+        finally:
+            other.close()
+        nat = run_native(eng.n, sql, False)
+        got = run_gpu(eng.g, sql, "execute", False)
+        lr = got.lr or {}
+        o, why = compare(st, nat, got, False, None, False)
+        if o == PASS and before and not (lr.get("rewritten") and not lr.get("fallback")):
+            o, why = DIFF, (f"a relation write on an unrelated database cost the device "
+                            f"({lr.get('reason')}: {str(lr.get('detail') or '')[:120]})")
+        self._record(res, "after-unrelated-write", sql, o, why, nat, got, lr, 1)
+        return res
+
+    def attached(self, gpudb, st, workdir: str) -> StmtResult:
+        """A database file ATTACHed and USEd: written by a plain connection of
+        the same instance, then swapped for another file under the same alias."""
+        import os
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        main, x, y = (os.path.join(workdir, n) for n in ("r2m.db", "r2x.db", "r2y.db"))
+        for p in (main, x, y):
+            for f in (p, p + ".wal"):
+                if os.path.exists(f):
+                    os.remove(f)
+        for path, mult in ((x, 1), (y, 3)):
+            c0 = duckdb.connect(path)
+            c0.execute(f"CREATE TABLE t AS SELECT (i % 10)::INTEGER AS k, ('S' || (i % 4)) AS s, (i * {mult})::BIGINT AS v "
+                       f"FROM range(100000) r(i)")
+            c0.close()
+        g = gpudb.connect(main, **TEST_KW)
+        raw = None
+        try:
+            g.execute(f"ATTACH '{x}' AS a2")
+            g.execute("USE a2")
+            for _ in range(2):
+                run_gpu(g, sql, "execute", False)
+            raw = duckdb.connect(main, config={"allow_unsigned_extensions": "true"})
+            raw.execute("USE a2")
+            for label, step in (("after-update", "UPDATE a2.t SET v = v + 1000 WHERE k = 3"),
+                                ("after-reattach", None)):
+                if step:
+                    raw.execute(step)
+                else:
+                    raw.execute("USE r2m")
+                    raw.execute("DETACH a2")
+                    raw.execute(f"ATTACH '{y}' AS a2")
+                    raw.execute("USE a2")
+                nat = run_native(raw, sql, False)
+                got = run_gpu(g, sql, "execute", False)
+                self._manual(res, label, sql, nat, got, got.lr)
+        finally:
+            if raw is not None:
+                raw.close()
+            g.close()
+        return res
