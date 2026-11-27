@@ -7175,6 +7175,63 @@ polars (not installed), Python 3.9–3.12 (every venv is 3.13; before 3.13
 `f_locals` is a snapshot dict rather than a proxy, which this layer reads the
 same way DuckDB does), and Windows paths.
 
+## 2026-11-27 — Output names on DuckDB 2.0.0: DESCRIBE is not the statement
+
+The first full correctness gate on DuckDB 2.0.0 found 17 statements of one
+form returning the wrong column NAME: `SELECT DISTINCT kc AS "KC" FROM ft …
+ORDER BY kc` came back as `kc` through gpudb on 2.0.0, `KC` natively and on
+2.0.1 / 1.5.6 through gpudb. The wrapper's text was not the cause; DuckDB
+2.0.0 is. Its `DESCRIBE` of a `SELECT DISTINCT` / `DISTINCT ON` whose alias
+differs from its column only in case names the column after the column,
+while executing the statement — or binding it as a relation — names it after
+the alias; the same holds for `* RENAME (kc AS "KC")` and for a subquery or
+CTE around such a SELECT. A generated set of 798 statements (aliases quoted
+and unquoted, case variants of a column, of another alias, of a table, É/é,
+names needing quotes, duplicates, unaliased aggregates spelled in other case
+or spacing, `*` / `EXCLUDE` / `REPLACE` / `RENAME` / `COLUMNS`, GROUP BY ALL /
+ORDER BY ALL, DISTINCT / DISTINCT ON, top-k, joins, subqueries, CTEs) has 37
+where DESCRIBE disagrees with execution on 2.0.0 and none on 2.0.1 or 1.5.6;
+a relation's `columns` agree with execution on all three, and its type text
+equals DESCRIBE's for every type tried. The wrapper pinned output names from
+DESCRIBE in twelve places, so `Connection._describe` now reads them off the
+bound relation instead. Through the wrapper, a matrix of names, types and
+rows over those forms, through `execute()` and `sql()`, two literals each:
+104 wrong names on 2.0.0 before, 0 after, 0 on 2.0.1 and 1.5.6 either way;
+no route moved (rewritten 4513 → 4616 on 2.0.0 is the wrong-named statements
+now counted as right). Under the shipped defaults (background residency,
+thresholds on, 5M rows) the published 0.7.5 wrapper returns `k512` for
+`SELECT DISTINCT k512 AS "K512", kc …` and `c_s` for `SELECT DISTINCT c_s AS
+"C_S" …` once their sets are resident; the few-group forms are declined there
+by the thresholds.
+
+The same gate run had two lazy-mode statements over the INTERVAL column
+`c_iv` that differ on 2.0.0 and not on 2.0.1. Replayed three times each with
+the wrapper of the gate run and with this one: the statement is declined
+(DuckDB answers both sides) and the DIFF comes and goes on 2.0.0. The gate's
+data holds `INTERVAL 1 MONTH` and `INTERVAL 30 DAY`, which DuckDB compares as
+equal; a GROUP BY puts them in one group and prints whichever spelling
+arrived first (natively, over 12 runs of one statement: 1.5.6 printed each
+spelling 6 times, 2.0.0 always `30 days`, 2.0.1 always `1 month`). It is
+DuckDB disagreeing with itself — the INTERVAL counterpart of `0.0` / `-0.0`
+— not the wrapper.
+
+Also seen: under DuckDB 2.0.0 every process that used gpudb prints
+nanobind's "leaked instances" report at interpreter exit, the published
+wrapper's included; it is not new here and was not pursued.
+
+**Measured.** The suite's new section (`output_name_checks`, 696 executions
+of names, types and rows against native) fails on 238fcbf with DuckDB 2.0.0
+(104 of 696 differ) and passes on 2.0.1 and 1.5.6 there; with the fix it
+passes on all three. Every suite passes on 2.0.1, 2.0.0 and 1.5.6, and
+`test_wrapper` in both DataFrame venvs (load 2–4). The quick gate on 2.0.1
+fails the same 27 statements as before (the interrupt family, the relation
+re-read, and the settings-across-handles area, which that worktree's baseline
+now lists as new); on 2.0.0 with the snapshot gate the fix fails exactly
+those 27 and 238fcbf six more, every one a `SELECT DISTINCT <col> AS
+"<COL>"` returning the column's name. Routes against 238fcbf on 2.0.1, 1.5.6
+and 2.0.0: identical on every list (TPC-H SF1 19 / 19 / 16, 20 / 20 / 17 and
+19 / 19 / 16 of 22).
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:
