@@ -7,7 +7,8 @@ total), column names, column types, or the error class when native raises.
 A valid statement that raises through gpudb is RAISED whatever it raised.
 
 Values are compared as typed Python values with NaN, -0.0 and the decimal
-scale kept; on the `sql()` path the rows are also compared as DuckDB's own
+scale kept — except a group's representative, compared by DuckDB's equality
+(_relaxed_columns); on the `sql()` path the rows are also compared as DuckDB's own
 text (`COLUMNS(*)::VARCHAR` over the relation the wrapper handed back), which
 is the only way to tell an infinite TIMESTAMP from 9999-12-31 23:59:59.999999,
 a TIMESTAMP_NS from its microsecond truncation, or one month from 30 days.
@@ -15,6 +16,8 @@ a TIMESTAMP_NS from its microsecond truncation, or one month from 30 days.
 from __future__ import annotations
 
 import collections
+import math
+import json
 import re
 import datetime
 import decimal
@@ -40,9 +43,12 @@ def canon(v):
     if isinstance(v, int):
         return ("I", v)
     if isinstance(v, float):
-        # -0.0 and 0.0 are one GROUP BY key and one min / max to DuckDB, which
-        # returns whichever it met first: the sign of a zero is not compared
-        return ("F", "nan" if v != v else ("0.0" if v == 0.0 else repr(v)))
+        # exact, the sign of a zero and of a NaN included: where DuckDB does not
+        # determine which of two equal values it returns (a group's
+        # representative), compare() compares by DuckDB's equality instead
+        if v != v:
+            return ("F", "-nan" if math.copysign(1.0, v) < 0 else "nan")
+        return ("F", repr(v))
     if isinstance(v, decimal.Decimal):
         return ("D", str(v))
     if isinstance(v, datetime.datetime):
@@ -162,10 +168,20 @@ def _fold(c, fold):
 def cmp_rows(nat: List[tuple], got: List[tuple], ordered: bool, total: bool, positions, nondet: bool,
              full: Optional[List[tuple]], fold: bool, alt=None, limited: bool = False,
              order_free: bool = False) -> Tuple[str, str]:
-    if order_free and ordered and not total and limited and full is not None and len(nat) == len(got):
-        # the ORDER BY key is not one the outputs determine, and a LIMIT cuts it:
-        # any rows of the full answer, as many as native returned, are an answer
-        if not (collections.Counter(got) - collections.Counter(full)):
+    if order_free and ordered and not total:
+        # the ORDER BY name may bind the alias or the table's column (stmts, the
+        # name hazard): right under either reading is right
+        if positions is None and alt:
+            o, why = cmp_rows(nat, got, ordered, total, None, nondet, full, fold, alt, limited)
+            if o != DIFF:
+                return o, why
+        if not limited:
+            if collections.Counter(nat) != collections.Counter(got):
+                return DIFF, "rows (as multisets)"
+            return (PASS, "") if nat == got else (AMBIG, "same rows, under an order the outputs do not determine")
+        if full is None:
+            return AMBIG, "rows cut by a LIMIT under an undetermined order (native without the LIMIT unreadable)"
+        if len(nat) == len(got) and not (collections.Counter(got) - collections.Counter(full)):
             return (PASS, "") if nat == got else (AMBIG, "rows cut by a LIMIT under an order the outputs do not determine")
         return DIFF, "rows that are not in native's answer without the LIMIT"
     if positions is None and alt and ordered and not total:
@@ -224,9 +240,15 @@ def compare(st, nat: Res, got: Res, nondet: bool, full: Optional[Res], fold: boo
         return DIFF, f"column names {[n for n, _ in got.desc]} vs native {[n for n, _ in nat.desc]}"
     if [t for _, t in nat.desc] != [t for _, t in got.desc]:
         return DIFF, f"column types {[t for _, t in got.desc]} vs native {[t for _, t in nat.desc]}"
-    ca = [tuple(canon(v) for v in r) for r in nat.rows]
-    cb = [tuple(canon(v) for v in r) for r in got.rows]
-    cf = [tuple(canon(v) for v in r) for r in full.rows] if full is not None and full.kind == "rows" else None
+    # a group's representative (min / max, a grouped column, DISTINCT) is
+    # compared by DuckDB's equality, everything else exactly (_relaxed_columns)
+    relax = _relaxed_columns(st.sql(0) if hasattr(st, "sql") else "", nat.desc, fold)
+
+    def typed(rows):
+        return [tuple(_equal_typed(canon(v), relax[j]) if j in relax else canon(v) for j, v in enumerate(r))
+                for r in rows]
+    ca, cb = typed(nat.rows), typed(got.rows)
+    cf = typed(full.rows) if full is not None and full.kind == "rows" else None
     alt = getattr(st, "alt_positions", None)
     o, why = cmp_rows(ca, cb, st.ordered, st.total, st.positions, nondet, cf, fold, alt, bool(st.limit_free),
                       getattr(st, "order_free", False))
@@ -236,36 +258,266 @@ def compare(st, nat: Res, got: Res, nondet: bool, full: Optional[Res], fold: boo
     # second time, on either side.
     if o == PASS and nat.text is not None and got.text is not None and (st.total or not st.ordered) \
             and not nondet:
-        zero = _arbitrary_zero_columns(st, nat.desc)
-        ta = [tuple(_text_cell(x, j in zero) for j, x in enumerate(r)) for r in nat.text]
-        tb = [tuple(_text_cell(x, j in zero) for j, x in enumerate(r)) for r in got.text]
+        ver = duckdb.__version__
+        ta = [tuple(_equal_text(x, relax.get(j), ver) for j, x in enumerate(r)) for r in nat.text]
+        tb = [tuple(_equal_text(x, relax.get(j), ver) for j, x in enumerate(r)) for r in got.text]
         o2, why2 = cmp_rows(ta, tb, st.ordered, st.total, st.positions, nondet, None, fold, alt)
         if o2 == DIFF:
             return DIFF, "as DuckDB text: " + why2
     return o, why
 
 
-_GROUPING_RE = re.compile(r"\b(?:GROUP\s+BY|DISTINCT|min\s*\(|max\s*\()", re.IGNORECASE)
+# ---- values DuckDB holds equal but prints differently ------------------------------------
+# A group's representative is whichever row of the group DuckDB met first, and
+# of two values it holds equal it may print either: 0.0 / -0.0 and nan / -nan
+# (FLOAT, DOUBLE), `1 month` / `30 days` (INTERVAL), and under a NOCASE
+# collation `a` / `A`. Measured: native alone printed both spellings of one
+# group run to run (-0.0 on 2.0.1 at 4 and 16 threads; the INTERVAL pair on
+# 1.5.6 six times each over 12 runs, on 2.0.0 one spelling per process). Such a
+# column is compared by DuckDB's own equality — and only such a column: a
+# grouped column, a DISTINCT output, or a min / max / any_value / first / last /
+# arg_min / arg_max / mode result. Everything else is compared exactly.
+# Checked: TIMETZ values at different offsets are not equal (no relaxation); a
+# DECIMAL column has one scale; a LIST / STRUCT with -0.0 prints it but the
+# gate's data holds no such column.
+_REP_AGGS = frozenset(("min", "max", "any_value", "arbitrary", "first", "last", "arg_min", "arg_max", "argmin",
+                       "argmax", "min_by", "max_by", "mode"))
+_PARSER = None
+_AGGS = None
+_REP_CACHE: Dict[str, Optional[frozenset]] = {}
 
 
-def _arbitrary_zero_columns(st, desc) -> set:
-    """Output columns whose text may spell a zero as `0.0` or `-0.0` at DuckDB's
-    choice: a FLOAT / DOUBLE column of a statement that groups (GROUP BY,
-    DISTINCT, min / max). DuckDB puts 0.0 and -0.0 in one group (they are equal)
-    and prints whichever row it met first, which differs run to run on more
-    than one thread (measured on 2.0.1: one statement printed both). The typed
-    comparison (canon) already treats the two as one value; the text one now
-    does too, there and nowhere else."""
-    if not _GROUPING_RE.search(st.template or ""):
-        return set()
-    return {j for j, (_n, t) in enumerate(desc or []) if str(t).upper() in ("DOUBLE", "FLOAT", "REAL")}
+def _parser():
+    global _PARSER, _AGGS
+    if _PARSER is None:
+        _PARSER = duckdb.connect()
+        _AGGS = frozenset(str(r[0]).lower() for r in _PARSER.execute(
+            "SELECT function_name FROM duckdb_functions() GROUP BY function_name "
+            "HAVING bool_or(function_type = 'aggregate')").fetchall())
+    return _PARSER
 
 
-def _text_cell(x, zero_arbitrary: bool):
+def _walk_rep(x, grouping: bool) -> bool:
+    """Does expression `x` carry a group's representative: a min / max / ...
+    result, or (in a statement that groups) a column read outside an aggregate?"""
+    if isinstance(x, list):
+        return any(_walk_rep(v, grouping) for v in x)
+    if not isinstance(x, dict):
+        return False
+    cls = x.get("class")
+    if cls in ("SUBQUERY", "WINDOW"):
+        return False
+    if cls == "FUNCTION":
+        name = str(x.get("function_name") or "").lower()
+        if name in _REP_AGGS:
+            return True
+        if name in (_AGGS or ()):
+            return False
+    if cls == "COLUMN_REF":
+        return grouping
+    return any(_walk_rep(v, grouping) for k, v in x.items() if k not in ("filter", "order_bys"))
+
+
+def _node_reps(node, ctes) -> Optional[List[bool]]:
+    if not isinstance(node, dict):
+        return None
+    if node.get("type") == "SET_OPERATION_NODE":
+        sides = _setop_sides(node)
+        reps = [_node_reps(c, ctes) for c in sides]
+        if not reps or any(r is None for r in reps) or len({len(r) for r in reps}) != 1:
+            return None
+        out = [any(col) for col in zip(*reps)]
+        if not node.get("setop_all", True):           # UNION without ALL deduplicates: every column
+            out = [True] * len(out)
+        return out
+    if node.get("type") != "SELECT_NODE":
+        return None
+    ctes = dict(ctes)
+    cm = node.get("cte_map") or {}
+    for ent in (cm.get("map") or []) if isinstance(cm, dict) else []:
+        v = ent.get("value") or {}
+        q = v.get("query_node") or (v.get("query") or {}).get("node")       # 2.0 / 1.5 shapes
+        if q is not None:
+            ctes[str(ent.get("key")).lower()] = q
+    grouping = bool(node.get("group_expressions")) or bool(node.get("group_sets")) \
+        or node.get("aggregate_handling") == "FORCE_AGGREGATES" \
+        or any((m or {}).get("type") == "DISTINCT_MODIFIER" for m in node.get("modifiers") or [])
+    ft = node.get("from_table") or {}
+    if ft.get("type") == "SUBQUERY":
+        inner_node = ((ft.get("subquery") or {}).get("node"))
+    elif ft.get("type") == "BASE_TABLE" and str(ft.get("table_name") or "").lower() in ctes:
+        inner_node = ctes[str(ft.get("table_name")).lower()]
+    else:
+        inner_node = None
+    out = []
+    sel = node.get("select_list") or []
+    for e in sel:
+        if e.get("class") in ("STAR", "COLUMNS") or e.get("type") == "STAR":
+            if grouping:
+                return [True] * 4096           # every column of a DISTINCT * (cut to the output's width)
+            if len(sel) == 1 and inner_node is not None:
+                return _node_reps(inner_node, ctes)     # `SELECT * FROM (…)`: the inner statement's
+            return None                         # a * beside other columns: not followed
+        out.append(_walk_rep(e, grouping))
+    # a plain projection of a derived table or CTE inherits its representatives by name
+    if not grouping and not any(out):
+        if inner_node is not None:
+            inner = _node_reps(inner_node, ctes)
+            names = _output_names(inner_node)
+            if inner is None or names is None:
+                return None
+            by = {n.lower(): r for n, r in zip(names, inner)}
+            out = []
+            for e in node.get("select_list") or []:
+                if e.get("class") == "COLUMN_REF":
+                    out.append(by.get(str((e.get("column_names") or [""])[-1]).lower(), True))
+                else:
+                    out.append(_walk_rep(e, True) and any(by.values()))
+    return out
+
+
+def _setop_sides(node) -> list:
+    if isinstance(node.get("left"), dict):
+        return [node.get("left"), node.get("right")]          # 1.5
+    return [c for c in node.get("children") or [] if isinstance(c, dict)]   # 2.0
+
+
+def _output_names(node) -> Optional[List[str]]:
+    if not isinstance(node, dict):
+        return None
+    if node.get("type") == "SET_OPERATION_NODE":
+        sides = _setop_sides(node)
+        return _output_names(sides[0]) if sides else None
+    names = []
+    for e in node.get("select_list") or []:
+        if e.get("alias"):
+            names.append(e["alias"])
+        elif e.get("class") == "COLUMN_REF":
+            names.append((e.get("column_names") or [""])[-1])
+        else:
+            names.append("")
+    return names
+
+
+def representative_columns(sql: str, width: int) -> Optional[frozenset]:
+    """The output columns of `sql` that carry a group's representative, from
+    DuckDB's parse; None when the statement's shape is not one this reader
+    follows (then compare() treats a column of a relaxed type as one where the
+    statement groups at all — the rule the gate used before)."""
+    if sql in _REP_CACHE:
+        hit = _REP_CACHE[sql]
+        return None if hit is None else frozenset(j for j in hit if j < width)
+    out = None
+    try:
+        tree = json.loads(_parser().execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
+        if not tree.get("error") and len(tree.get("statements") or []) == 1:
+            reps = _node_reps(tree["statements"][0]["node"], {})
+            if reps is not None:
+                out = frozenset(j for j, r in enumerate(reps) if r)
+    except Exception:            # noqa: BLE001 — not parsed here: the fallback below
+        out = None
+    if len(_REP_CACHE) > 20000:
+        _REP_CACHE.clear()
+    _REP_CACHE[sql] = out
+    return None if out is None else frozenset(j for j in out if j < width)
+
+
+_GROUPING_RE = re.compile(r"\b(?:GROUP\s+BY|DISTINCT|(?:min|max|any_value|arbitrary|first|last|arg_min|arg_max|"
+                          r"argmin|argmax|min_by|max_by|mode)\s*\()", re.IGNORECASE)
+_FLOAT_TYPES = ("DOUBLE", "FLOAT", "REAL")
+
+
+def _relaxed_columns(sql: str, desc, fold: bool) -> Dict[int, str]:
+    """{column: kind} for the columns compared by DuckDB's equality."""
+    kinds = {}
+    for j, (_n, t) in enumerate(desc or []):
+        tu = str(t).upper()
+        if tu in _FLOAT_TYPES:
+            kinds[j] = "float"
+        elif tu == "INTERVAL":
+            kinds[j] = "interval"
+        elif fold and tu == "VARCHAR":
+            kinds[j] = "nocase"
+    if not kinds:
+        return {}
+    reps = representative_columns(sql, len(desc))
+    if reps is None:
+        reps = set(range(len(desc))) if _GROUPING_RE.search(sql or "") else set()
+    return {j: k for j, k in kinds.items() if j in reps}
+
+
+_MONTH = 30
+_DAY_US = 86400 * 1000000
+_IV_PART = re.compile(r"(-?\d+)\s+(year|years|mon|mons|month|months|day|days)\b")
+_IV_TIME = re.compile(r"(-)?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
+
+
+def interval_parts(text: str) -> Optional[Tuple[int, int, int]]:
+    """(months, days, micros) of DuckDB's text for an INTERVAL; None when the
+    text is not one."""
+    months = days = micros = 0
+    rest = text
+    for num, unit in _IV_PART.findall(text):
+        n = int(num)
+        if unit.startswith("year"):
+            months += 12 * n
+        elif unit.startswith("mon"):
+            months += n
+        else:
+            days += n
+        rest = rest.replace(f"{num} {unit}", "", 1)
+    m = _IV_TIME.search(rest)
+    if m:
+        us = (int(m.group(2)) * 3600 + int(m.group(3)) * 60 + int(m.group(4))) * 1000000 \
+            + int((m.group(5) or "0").ljust(6, "0"))
+        micros = -us if m.group(1) else us
+        rest = rest.replace(m.group(0), "", 1)
+    if rest.strip():
+        return None
+    return months, days, micros
+
+
+def interval_key(parts: Tuple[int, int, int], version: str) -> tuple:
+    """What DuckDB's `=` compares an INTERVAL by. 2.x: the whole length with a
+    month of 30 days (`1 month -1 day` = `29 days`); 1.x: the normalised parts,
+    micros carried into days and days into months with truncation toward zero
+    (there `1 month -1 day` <> `29 days`) — measured, and checked against DuckDB's own `=` on random pairs
+    by release_gate_selftest.py."""
+    mo, d, us = parts
+    if not version.startswith("1."):
+        return ("t", (mo * _MONTH + d) * _DAY_US + us)
+
+    def tdiv(a, b):
+        q = abs(a) // abs(b)
+        return q if (a >= 0) == (b > 0) else -q
+    # micros carry into days first, then days into months (C++ division)
+    days = d + tdiv(us, _DAY_US)
+    rus = us - tdiv(us, _DAY_US) * _DAY_US
+    return ("n", mo + tdiv(days, _MONTH), days - tdiv(days, _MONTH) * _MONTH, rus)
+
+
+def _equal_typed(c, kind: str):
+    if kind == "float" and c and c[0] == "F":
+        return ("F", "nan" if c[1] in ("nan", "-nan") else ("0.0" if c[1] in ("0.0", "-0.0") else c[1]))
+    if kind == "nocase" and c and c[0] == "S":
+        return ("S", c[1].lower())
+    return c          # INTERVAL: Python's timedelta already counts a month as 30 days
+
+
+def _equal_text(x, kind: Optional[str], version: str):
     if x is None:
         return ("N",)
-    if zero_arbitrary and x in ("-0.0", "-0"):
-        return ("S", x[1:])
+    if kind == "float":
+        if x in ("-0.0", "-0"):
+            return ("S", x[1:])
+        if x == "-nan":
+            return ("S", "nan")
+    elif kind == "interval":
+        p = interval_parts(x)
+        if p is not None:
+            return ("V",) + interval_key(p, version)
+    elif kind == "nocase":
+        return ("S", x.lower())
     return ("S", x)
 
 

@@ -50,6 +50,76 @@ def zero_sign():
     check(o == R.DIFF, f"only a zero's sign is folded, never another value's ({o})")
 
 
+
+def equal_values():
+    print("== values DuckDB holds equal and prints differently: only a group's representative")
+    import duckdb
+    import random
+    ver = duckdb.__version__
+    dd = [("c_db", "DOUBLE"), ("s", "DOUBLE")]
+    g = stmt("SELECT c_db, sum(d) AS s FROM ft GROUP BY c_db ORDER BY 1", positions=[0])
+    # typed: the representative's sign is DuckDB's choice, a sum's is not
+    o, _ = R.compare(g, res([(-0.0, 1.0)], None, dd), res([(0.0, 1.0)], None, dd), False, None, False)
+    check(o == R.PASS, f"typed: a grouped DOUBLE key -0.0 / 0.0 is one answer ({o})")
+    o, _ = R.compare(g, res([(1.0, -0.0)], None, dd), res([(1.0, 0.0)], None, dd), False, None, False)
+    check(o == R.DIFF, f"typed: ... but a sum's sign is determined and compared exactly ({o})")
+    nan, mnan = float("nan"), -float("nan")
+    o, _ = R.compare(g, res([(mnan, 1.0)], ["-nan", "1.0"] and [("-nan", "1.0")], dd),
+                     res([(nan, 1.0)], [("nan", "1.0")], dd), False, None, False)
+    check(o == R.PASS, f"a grouped NaN key: -nan / nan are one group ({o})")
+    o, _ = R.compare(g, res([(1.0, mnan)], None, dd), res([(1.0, nan)], None, dd), False, None, False)
+    check(o == R.DIFF, f"... a sum's NaN sign is compared exactly ({o})")
+    m = stmt("SELECT min(c_db) AS c_db, max(c_db) AS s FROM ft", positions=None)
+    o, _ = R.compare(m, res([(-0.0, 0.0)], [("-0.0", "0.0")], dd), res([(0.0, -0.0)], [("0.0", "-0.0")], dd),
+                     False, None, False)
+    check(o == R.PASS, f"min / max over -0.0 and 0.0: either spelling ({o})")
+    p = stmt("SELECT c_db, d AS s FROM ft ORDER BY 1, 2", positions=[0, 1])
+    o, _ = R.compare(p, res([(-0.0, 1.0)], None, dd), res([(0.0, 1.0)], None, dd), False, None, False)
+    check(o == R.DIFF, f"a plain projection: -0.0 is the stored value and compared exactly ({o})")
+    # INTERVAL: `1 month` and `30 days` are equal on every version
+    di = [("c_iv", "INTERVAL"), ("n", "BIGINT")]
+    td = __import__("datetime").timedelta(days=30)
+    gi = stmt("SELECT c_iv, count(*) AS n FROM ft GROUP BY c_iv ORDER BY 1", positions=[0])
+    o, _ = R.compare(gi, res([(td, 3)], [("1 month", "3")], di), res([(td, 3)], [("30 days", "3")], di),
+                     False, None, False)
+    check(o == R.PASS, f"a grouped INTERVAL key printed `1 month` / `30 days`: one answer ({o})")
+    o, _ = R.compare(gi, res([(td, 3)], [("1 month", "3")], di), res([(td, 3)], [("31 days", "3")], di),
+                     False, None, False)
+    check(o == R.DIFF, f"... `31 days` is another value ({o})")
+    pi = stmt("SELECT c_iv, v AS n FROM ft ORDER BY 1, 2", positions=[0, 1])
+    o, _ = R.compare(pi, res([(td, 3)], [("1 month", "3")], di), res([(td, 3)], [("30 days", "3")], di),
+                     False, None, False)
+    check(o == R.DIFF, f"... and a plain projection's INTERVAL text is compared exactly ({o})")
+    k2 = R.interval_key(R.interval_parts("1 month -1 day"), "2.0.1") == R.interval_key(R.interval_parts("29 days"), "2.0.1")
+    k1 = R.interval_key(R.interval_parts("1 month -1 day"), "1.5.6") == R.interval_key(R.interval_parts("29 days"), "1.5.6")
+    check(k2 and not k1, f"`1 month -1 day` = `29 days` on 2.x, not on 1.x, as DuckDB compares ({k2}, {k1})")
+    # the normaliser against DuckDB's own `=`, on its own text, for random pairs
+    c = duckdb.connect()
+    rng = random.Random(7)
+    vals = []
+    for _ in range(300):
+        mo, d, h = rng.choice([0, 0, 1, -1, 2, 12]), rng.choice([0, 30, -30, 1, -1, 29, 31, 60]), rng.choice(
+            [0, 24, -24, 12, 36, 720, -1])
+        vals.append(f"INTERVAL '{mo} months {d} days {h} hours'")
+    pairs = [(rng.choice(vals), rng.choice(vals)) for _ in range(600)] + [(v, v) for v in vals[:20]]
+    bad = []
+    for a, b in pairs:
+        ta, tb, eq = c.execute(f"SELECT CAST({a} AS VARCHAR), CAST({b} AS VARCHAR), {a} = {b}").fetchone()
+        pa, pb = R.interval_parts(ta), R.interval_parts(tb)
+        mine = pa is not None and pb is not None and R.interval_key(pa, ver) == R.interval_key(pb, ver)
+        if mine != eq or pa is None or pb is None:
+            bad.append((ta, tb, eq, mine))
+    check(not bad, f"INTERVAL equality read off DuckDB's text agrees with DuckDB's `=` on {len(pairs)} pairs "
+                   f"(DuckDB {ver}) {bad[:3]}")
+    # NOCASE collation: a grouped string's spelling, only under the collation
+    ds = [("c_s", "VARCHAR"), ("n", "BIGINT")]
+    gs = stmt("SELECT c_s, count(*) AS n FROM ft GROUP BY c_s ORDER BY 2", positions=[1])
+    o, _ = R.compare(gs, res([("A", 3)], [("A", "3")], ds), res([("a", 3)], [("a", "3")], ds), False, None, True)
+    check(o == R.PASS, f"under NOCASE a grouped string's case is DuckDB's choice ({o})")
+    o, _ = R.compare(gs, res([("A", 3)], [("A", "3")], ds), res([("a", 3)], [("a", "3")], ds), False, None, False)
+    check(o == R.DIFF, f"... and without the collation it is compared exactly ({o})")
+
+
 def order_binding():
     print("== an ORDER BY name inside an expression that can bind a table column")
     found_cast = found_alias = 0
@@ -59,13 +129,13 @@ def order_binding():
         if not str(o).startswith("hazard"):
             continue
         m = str(o)[len("hazard"):]
-        if m in ("cast", "neg", "qualified"):
-            if st.alt_positions is None and not st.total:
+        if m in ("cast", "neg", "qualified", "paren"):
+            if st.order_free and not st.total:
                 found_cast += 1
-        elif m == "paren" and st.alt_positions is None and not st.total and "(" in st.sql(0).split(" ORDER BY ")[1]:
-            found_alias += 1                  # a parenthesised name must keep the alias's judgement
+        elif m == "paren" and st.order_free and not st.alt_positions:
+            found_alias += 1                  # a parenthesised name keeps the alias's reading beside the other
     check(found_cast > 0, f"the generator marks such orders as not judged in order ({found_cast} statements)")
-    check(found_alias == 0, f"... but never a parenthesised name, which binds the alias first ({found_alias} marked)")
+    check(found_alias == 0, f"... and keeps the alias's reading where there is one ({found_alias} without it)")
     # the measured case itself
     nat = [(1,), (3,), (2,)]
     got = [(2,), (1,), (3,)]
@@ -91,6 +161,25 @@ def order_binding():
     check(o == R.AMBIG, f"a LIMIT under such an order: other rows of the full answer are native-ambiguous ({o} {why})")
     o, why = R.compare(st3, res([(0, 1), (0, 2)], None, d3), res([(0, 1), (9, 9)], None, d3), False, full, False)
     check(o == R.DIFF, f"... and a row not in the full answer is a difference ({o})")
+    # the parenthesised alias over ties at a LIMIT (5a5983571f8e on 2.0.0, where
+    # native itself gave other rows of the tie run to run): judged under both readings
+    st4 = stmt("SELECT DISTINCT kb AS v, k300, c_ti FROM ft ORDER BY (v) LIMIT 2", total=False,
+               positions=None, alt=[[0]])
+    st4.limit_free, st4.order_free = "SELECT DISTINCT kb AS v, k300, c_ti FROM ft ORDER BY (v)", True
+    d4 = [("v", "SMALLINT"), ("k300", "INTEGER"), ("c_ti", "TINYINT")]
+    full4 = res([(0, 174, 3), (0, 211, -3), (0, None, None), (0, None, -128), (1, 5, 5)], None, d4)
+    o, why = R.compare(st4, res([(0, 174, 3), (0, 211, -3)], None, d4), res([(0, None, None), (0, None, -128)], None, d4),
+                       False, full4, False)
+    check(o == R.AMBIG, f"ties at a LIMIT under (v): other rows of the tie are native-ambiguous ({o} {why})")
+    o, why = R.compare(st4, res([(0, 174, 3), (0, 211, -3)], None, d4), res([(0, 174, 3), (7, 7, 7)], None, d4),
+                       False, full4, False)
+    check(o == R.DIFF, f"... and a row native's full answer does not hold is a difference ({o})")
+    st5 = stmt("SELECT DISTINCT kb AS v, c_ti FROM ft ORDER BY (v)", total=False, positions=None, alt=[[0]])
+    st5.order_free = True
+    o, why = R.compare(st5, res([(0, 1), (1, 1)], None, d3), res([(1, 1), (0, 1)], None, d3), False, None, False)
+    check(o == R.AMBIG, f"without a LIMIT, the same rows under the table column's reading stand ({o} {why})")
+    o, why = R.compare(st5, res([(0, 1), (1, 1)], None, d3), res([(0, 1), (1, 2)], None, d3), False, None, False)
+    check(o == R.DIFF, f"... other rows do not ({o})")
 
 
 def _rec(sid, outcome, ver, backend, sql="SELECT 1"):
@@ -171,6 +260,7 @@ def baseline_backends():
 
 if __name__ == "__main__":
     zero_sign()
+    equal_values()
     order_binding()
     baseline_backends()
     print(f"\n{len(FAILS)} failures" if FAILS else "\nall gate self-tests passed")

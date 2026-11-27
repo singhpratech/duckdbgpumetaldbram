@@ -1,78 +1,14 @@
 {
- "about": "Known-open failures of scripts/release_gate.py on the integration tree (the four rule-2 fixes, count_if and the settings branch merged), keyed by statement id (see docs/DEVELOPMENT.md, 'The release gate'). Each entry lists, per backend, the DuckDB versions it fails on ('on'); it is matched only there. A run fails on a failure not listed here and on a listed entry that now passes: remove entries as their fix merges. Written from --full runs on Apple Silicon (Metal) under DuckDB 2.0.1 and 1.5.6; every entry left is a review class whose fix is on fix/ext-rule1-review-fixes. CUDA entries are added with --merge-baseline from a CUDA --full results file.",
+ "about": "Known-open failures of scripts/release_gate.py on the integration tree (the four rule-2 fixes, count_if and the settings branch merged), keyed by statement id (see docs/DEVELOPMENT.md, 'The release gate'). Each entry lists, per backend, the DuckDB versions it fails on ('on'); it is matched only there. A run fails on a failure not listed here and on a listed entry that now passes: remove entries as their fix merges. Written from --quick runs on Apple Silicon (Metal) under DuckDB 2.0.1, 1.5.6 and 2.0.0 (the per-backend merge); what remains is the relation re-read class, known-open by decision. CUDA entries are added with --merge-baseline.",
  "areas": {
-  "review:filter-raise": {
-   "entries": 3,
-   "fix": "branch fix/ext-rule1-review-fixes (independent review of 8d76e3b, 2026-11-27)",
-   "open": true,
-   "what": "agg(x) FILTER (WHERE c) rewritten to agg(CASE WHEN c THEN x END) hides an error DuckDB raises for the filtered-out rows (_aggs._rewrite_agg)"
-  },
-  "review:join-on-literal": {
-   "entries": 1,
-   "fix": "branch fix/ext-rule1-review-fixes (independent review of 8d76e3b, 2026-11-27)",
-   "open": true,
-   "what": "An eager uploaded join whose ON literal empties it raises 'no resident set' through sql()"
-  },
-  "review:temporal-text": {
-   "entries": 4,
-   "fix": "branch fix/ext-rule1-review-fixes (independent review of 8d76e3b, 2026-11-27)",
-   "open": true,
-   "what": "A DATE / TIMESTAMP spelling DuckDB rejects is read by Python's fromisoformat (_rewrite._temporal_const)"
-  },
   "review:write-read": {
-   "entries": 5,
-   "fix": "branch fix/ext-rule1-review-fixes (independent review of 8d76e3b, 2026-11-27)",
+   "entries": 4,
+   "fix": "known-open by decision (2026-11-27): the relation is DuckDB's own once handed back; the guard trips rather than answer from a stale set",
    "open": true,
-   "what": "A write through from_query() is not seen; a sql() relation re-read after a write raises GPUDB_STALE"
-  },
-  "review:ws-literal": {
-   "entries": 5,
-   "fix": "branch fix/ext-rule1-review-fixes (independent review of 8d76e3b, 2026-11-27)",
-   "open": true,
-   "what": "Two statements that differ only by whitespace inside a quoted or dollar-quoted string or a quoted identifier share one cache key (Connection._normalise)"
+   "what": "A sql() relation read again after a write raises GPUDB_STALE where native returns the new rows (relations are re-run on every read)"
   }
  },
  "entries": {
-  "01b26ba04323": {
-   "area": "review:filter-raise",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT count(CAST(c_s AS INTEGER)) FILTER (WHERE c_s IN ('2')) FROM ft"
-  },
-  "080e4a2e4ef3": {
-   "area": "review:filter-raise",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, sum(CAST(c_s AS INTEGER)) FILTER (WHERE c_s = '2') FROM ft GROUP BY k7 ORDER BY k7"
-  },
   "1135a7c4a8e9": {
    "area": "review:write-read",
    "backend": [
@@ -80,6 +16,7 @@
    ],
    "duckdb": [
     "1.5.6",
+    "2.0.0",
     "2.0.1"
    ],
    "flaky": false,
@@ -87,151 +24,12 @@
    "on": {
     "METAL": [
      "1.5.6",
+     "2.0.0",
      "2.0.1"
     ]
    },
    "outcome": "RAISED",
    "sql": "SELECT d.grp, sum(fw.v) FROM fw JOIN du d ON fw.k300 = d.id GROUP BY d.grp ORDER BY d.grp"
-  },
-  "13214b438acf": {
-   "area": "review:ws-literal",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*), sum(v) FROM ft WHERE c_s = $$  $$ GROUP BY k7 ORDER BY k7"
-  },
-  "263a3088d9f5": {
-   "area": "review:temporal-text",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*) FROM ft WHERE c_ts > TIMESTAMP '20200101T050000' GROUP BY k7 ORDER BY k7"
-  },
-  "45bd964e7ff5": {
-   "area": "review:temporal-text",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*) FROM ft WHERE c_dt > DATE '20200105' GROUP BY k7 ORDER BY k7"
-  },
-  "4f27554f5929": {
-   "area": "review:ws-literal",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*) AS \"a  b\" FROM ft GROUP BY k7 ORDER BY k7"
-  },
-  "796f21d1e9f0": {
-   "area": "review:ws-literal",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT count(*), sum(v) FROM ft WHERE c_s = $$  $$"
-  },
-  "82a60e0b5d84": {
-   "area": "review:join-on-literal",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review-lazy",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "RAISED",
-   "sql": "SELECT dn.tag, count(*) FROM ft JOIN dn ON ft.k7 = dn.id AND dn.w2 < 0 GROUP BY dn.tag ORDER BY dn.tag"
-  },
-  "8df471428f72": {
-   "area": "review:temporal-text",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT count(*), sum(v) FROM ft WHERE c_dt <= DATE '20200105'"
   },
   "a34b9b647224": {
    "area": "review:write-read",
@@ -240,6 +38,7 @@
    ],
    "duckdb": [
     "1.5.6",
+    "2.0.0",
     "2.0.1"
    ],
    "flaky": false,
@@ -247,71 +46,12 @@
    "on": {
     "METAL": [
      "1.5.6",
+     "2.0.0",
      "2.0.1"
     ]
    },
    "outcome": "RAISED",
    "sql": "SELECT c_s, count(*) FROM fw WHERE w < 5 GROUP BY c_s ORDER BY c_s"
-  },
-  "b4be797cefb9": {
-   "area": "review:ws-literal",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*), sum(v) FROM ft WHERE c_s = $$a  $$ GROUP BY k7 ORDER BY k7"
-  },
-  "b9fb37e1f5f5": {
-   "area": "review:ws-literal",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*) FROM ft WHERE c_s <> $tag$  $tag$ GROUP BY k7 ORDER BY k7"
-  },
-  "c06b27d96700": {
-   "area": "review:filter-raise",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count_if(CAST(c_s AS INTEGER) > 1) FILTER (WHERE c_s = '2') FROM ft GROUP BY k7 ORDER BY k7"
   },
   "d385171ae1fa": {
    "area": "review:write-read",
@@ -320,6 +60,7 @@
    ],
    "duckdb": [
     "1.5.6",
+    "2.0.0",
     "2.0.1"
    ],
    "flaky": false,
@@ -327,6 +68,7 @@
    "on": {
     "METAL": [
      "1.5.6",
+     "2.0.0",
      "2.0.1"
     ]
    },
@@ -340,6 +82,7 @@
    ],
    "duckdb": [
     "1.5.6",
+    "2.0.0",
     "2.0.1"
    ],
    "flaky": false,
@@ -347,68 +90,30 @@
    "on": {
     "METAL": [
      "1.5.6",
+     "2.0.0",
      "2.0.1"
     ]
    },
    "outcome": "RAISED",
    "sql": "SELECT k7, count(*), sum(v) FROM fw GROUP BY k7 ORDER BY k7"
-  },
-  "fc4aff3f67fb": {
-   "area": "review:temporal-text",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "review",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*) FROM ft WHERE c_dt > DATE '2020-W02-1' GROUP BY k7 ORDER BY k7"
-  },
-  "fd0964b913e0": {
-   "area": "review:write-read",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "1.5.6",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "write-read:from_query",
-   "on": {
-    "METAL": [
-     "1.5.6",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT count(*), sum(v), min(v), max(v) FROM fw"
   }
  },
  "generated_by": {
-  "budget": "full",
-  "rows": 5000,
-  "seed": 1
+  "merged_from": "gate_quick_2.0.0.jsonl",
+  "records": 5367
  },
  "runs_merged": {
   "METAL 1.5.6": {
-   "budget": "full",
-   "rows": 5000,
-   "seed": 1
+   "merged_from": "gate_quick_1.5.6.jsonl",
+   "records": 5367
+  },
+  "METAL 2.0.0": {
+   "merged_from": "gate_quick_2.0.0.jsonl",
+   "records": 5367
   },
   "METAL 2.0.1": {
-   "budget": "full",
-   "rows": 5000,
-   "seed": 1
+   "merged_from": "gate_quick_2.0.1.jsonl",
+   "records": 5367
   }
  }
 }

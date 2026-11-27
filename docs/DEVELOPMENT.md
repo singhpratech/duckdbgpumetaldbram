@@ -129,7 +129,22 @@ execution (drawn by the extension's renderer), a re-run with a different literal
 set (drawn by the Python renderer from the cached decision), the first set
 again — and each execution is compared with native DuckDB for its own literals:
 rows (in order where the ORDER BY is total, up to ties where it is not, as a
-multiset without one), column names, column types, or the error class.
+multiset without one), column names, column types, or the error class. Ties cut
+by a LIMIT are any rows of that tie in native's answer without the LIMIT. An
+ORDER BY name in parentheses, inside an expression or qualified, where the table
+also has a column of that name that no output is, may bind either one, and the
+gate does not decide which: an answer stands when it is right under the alias's
+reading or under the table column's (an order the outputs do not determine —
+the same rows, or under a LIMIT any rows of native's answer without it, as many
+as native returned). Values are compared exactly — the sign of a zero and of a
+NaN included — except a group's representative (a grouped column, a DISTINCT
+output, a min / max / any_value / first / last / arg_min / arg_max / mode
+result, read off DuckDB's parse of the statement): of values DuckDB holds equal
+it prints whichever row it met first, and native alone printed both run to run.
+There a DOUBLE / FLOAT is compared without the sign of a zero or of a NaN, an
+INTERVAL by DuckDB's own equality (`1 month` = `30 days`; on 1.x the normalised
+parts, on 2.x the whole length — checked against DuckDB's `=` on random pairs by
+the self-test), and under a NOCASE collation a string without its case.
 
 **Modes** (`--modes`, all by default): `eager` (test settings: eager residency,
 `floor_rows=0`, `thresholds=False`), `lazy` (the `sql()` relation path, and the

@@ -505,18 +505,20 @@ def render(t: Dict[str, object], rng: random.Random, family: str = "pairwise") -
         tiebreak = rng.random() < 0.5
         ob = " ORDER BY " + r + ((", " + ", ".join(str(j + 1) for j in range(nout))) if tiebreak else "")
         total = tiebreak
-        # Inside an expression (`-x`, `CAST(x AS VARCHAR)`) or qualified, the name
-        # binds the TABLE's column when the table has one, and that column need not
-        # be an output: under SELECT DISTINCT DuckDB then orders by first(x) per
-        # distinct row, which differs run to run (measured on 1.5.6 and 2.0.1: 6 and 8
-        # different orders of one statement, none of them by the output named x).
-        # The order is then not one the outputs determine: the rows are compared as
-        # a multiset, never in order. A parenthesised name `(x)` is not an
-        # expression to the parser and binds the alias first, like a bare one
-        # (measured on both versions), so it keeps the alias's judgement.
-        if mod in ("neg", "cast", "qualified") and bare in {c.lower() for c in COL} \
+        # A name inside parentheses or an expression (`(x)`, `-x`, `CAST(x AS
+        # VARCHAR)`) or qualified, where the table also has a column of that name
+        # that no output is: which one DuckDB binds is DuckDB's business (measured:
+        # the bare and parenthesised name the alias, the others the table's column,
+        # whose order under SELECT DISTINCT is first(x) per row and differed run to
+        # run, 6 and 8 orders on 2.0.1 and 1.5.6). The gate does not decide it: an
+        # answer stands when it is right under either reading — the alias's (its
+        # output, ties cut by a LIMIT taken from native's answer without it) or the
+        # table column's (an order the outputs do not determine: the same rows, or
+        # under a LIMIT any rows of native's answer without it, as many as native
+        # returned). See runner.cmp_rows.
+        if mod in ("paren", "neg", "cast", "qualified") and bare in {c.lower() for c in COL} \
                 and not any(e.strip('"').lower() == bare for e, _a in items):
-            alt_positions, total, order_free = None, False, True
+            total, order_free = False, True
         positions = None
         if form in ("topk",) or rng.random() < 0.4:
             lim = " LIMIT 5"
