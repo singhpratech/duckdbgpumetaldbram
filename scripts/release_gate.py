@@ -14,6 +14,15 @@ statement raises. See docs/DEVELOPMENT.md, "The release gate".
                                   [--baseline scripts/release_gate_baseline.json]
                                   [--write-baseline FILE] [--out results.jsonl]
                                   [--replay ID | --only SUBSTRING] [--wrapper DIR] [--cpu-reference]
+  python3 scripts/release_gate.py --merge-baseline scripts/release_gate_baseline.json
+                                  --from results.jsonl [--duckdb VER --backend NAME]
+
+A baseline entry is matched only on a backend it lists, under the DuckDB
+versions listed for that backend (`on`: {backend: [versions]}). --merge-baseline
+runs nothing: it records another machine's results file (another backend, or
+another DuckDB version) into the baseline the way --write-baseline would have,
+and prints every statement that fails on one backend and passes on another
+loudly; it then exits 1, so a backend difference is never merged silently.
 
 Exit status: 0 when nothing differs and nothing raised (or, with --baseline,
 when every failure is a listed known-open one AND every listed one that ran
@@ -38,13 +47,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 MODES = ["eager", "lazy", "background", "write-same", "write-sibling", "write-raw", "settings", "warm", "cursor",
-         "shipped"]
+         "shipped", "review", "review-lazy", "write-read", "interrupt"]
 # Statement counts per mode. `None` = every generated statement of the pool.
 BUDGETS = {
     "quick": dict(random=0, literal=600, lazy=250, background=60, write=60, settings_per=1, warm=150, cursor=60,
-                  shipped=16, big_rows=1_100_000, settings_relevant=True),
+                  shipped=16, big_rows=1_100_000, settings_relevant=True, interrupt=4),
     "full": dict(random=1500, literal=None, lazy=None, background=500, write=300, settings_per=12, warm=800,
-                 cursor=300, shipped=40, big_rows=1_100_000),
+                 cursor=300, shipped=40, big_rows=1_100_000, interrupt=None),
 }
 
 
@@ -97,6 +106,19 @@ def build_tasks(args, stmts_mod, modes_mod):
         tasks += [("warm", "warm", st, None) for st in sample(b["warm"], salt="warm")]
     if "cursor" in want:
         tasks += [("cursor", "cursor", st, None) for st in sample(b["cursor"], salt="cursor")]
+    # the review classes (2026-11-27): consecutive statements on one connection, decisions kept
+    review = stmts_mod.generate_review(args.seed)
+    if "review" in want:
+        tasks += [("review", "warm", st, None) for st in review]
+    if "review-lazy" in want:
+        tasks += [("review-lazy", "warm", st, None) for st in review if st.family == "review:join-on-literal"]
+    if "write-read" in want:
+        for j, st in enumerate(stmts_mod.generate_write_read(args.seed)):
+            tasks += [("write-read:reread", "write_read", st, ("reread", j)),
+                      ("write-read:from_query", "write_read", st, ("from_query", j))]
+    if "interrupt" in want:
+        tasks += [("interrupt", "interrupt", st, None)
+                  for st in sample(b["interrupt"], stmts_mod.generate_interrupt(args.seed), "interrupt")]
     if "shipped" in want:
         tasks += [("shipped", "basic", st, None) for st in sample(b["shipped"], stmts_mod.generate_shipped(args.seed),
                                                                  "shipped")]
@@ -124,7 +146,17 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true", help="print the task counts and exit")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--max-fail", type=int, default=25)
+    ap.add_argument("--merge-baseline", default=None, metavar="BASELINE",
+                    help="record the results file --from into this baseline, without running anything")
+    ap.add_argument("--from", dest="from_results", default=None, metavar="RESULTS",
+                    help="with --merge-baseline: a --out file of a run on another machine")
+    ap.add_argument("--duckdb", default=None, help="with --merge-baseline: the DuckDB version of an older --from file")
+    ap.add_argument("--backend", default=None, help="with --merge-baseline: the backend of an older --from file")
     args = ap.parse_args(argv)
+    if args.merge_baseline or args.from_results:
+        if not (args.merge_baseline and args.from_results):
+            ap.error("--merge-baseline and --from go together")
+        return merge_baseline(args)
     args.modes = [m for m in args.modes.split(",") if m]
     bad = [m for m in args.modes if m not in MODES]
     if bad:
@@ -179,7 +211,7 @@ def main(argv=None) -> int:
                 engines[key] = M.Engine(gpudb, {}, data.big_setup_sql(args.seed, big_rows), args.cpu_reference)
             elif key == "background":
                 engines[key] = M.Engine(gpudb, M.BG_KW, base_setup, args.cpu_reference)
-            elif key.startswith("write"):
+            elif key.startswith("write"):     # write-same / -sibling / -raw / write-read
                 engines[key] = M.Engine(gpudb, M.TEST_KW, base_setup + data.write_setup_sql(), args.cpu_reference)
             else:
                 engines[key] = M.Engine(gpudb, M.TEST_KW, base_setup, args.cpu_reference)
@@ -190,14 +222,15 @@ def main(argv=None) -> int:
     def proto(mode):
         group = mode.split(":")[0]
         if mode not in protos:
-            api = "sql" if group == "lazy" else "execute"
+            api = "sql" if group in ("lazy", "review-lazy") else "execute"
             # eager uploads on sight, but a set dropped by a write or a setting reports
             # not_resident for the execution that schedules its rebuild
             wait = {"background": 6.0, "shipped": 20.0, "settings": 0.3, "write-same": 0.3, "write-sibling": 0.3,
                     "write-raw": 0.3}.get(group, 0.0)
             tmap = {"ft": "fw", "vf": "vfw"} if group.startswith("write") else None
-            protos[mode] = M.Protocol(mode, api, wait, tmap, nondet_check=not group.startswith(("write", "settings")),
-                                      verbose=args.verbose)
+            cls = M.ReviewProtocol if group in ("write-read", "interrupt") else M.Protocol
+            protos[mode] = cls(mode, api, wait, tmap, nondet_check=not group.startswith(("write", "settings")),
+                               verbose=args.verbose)
         return protos[mode]
 
     out_f = open(args.out, "w") if args.out else None
@@ -219,6 +252,10 @@ def main(argv=None) -> int:
                 r = p.basic(eng, st, how=kind)
             elif kind == "write":
                 r = p.write(eng, st, par[0], par[1])
+            elif kind == "write_read":
+                r = p.write_read(eng, st, par[0], par[1])
+            elif kind == "interrupt":
+                r = p.interrupt(lambda: M.Engine(gpudb, M.TEST_KW, base_setup, args.cpu_reference), st)
             else:
                 r = p.setting(eng, st, *par)
         except Exception as e:      # noqa: BLE001 — a harness failure must not pass as a gate pass
@@ -232,6 +269,7 @@ def main(argv=None) -> int:
         done[group] += 1
         if out_f:
             out_f.write(json.dumps({"sid": r.sid, "mode": r.mode, "family": st.family, "outcome": r.outcome,
+                                    "duckdb": duckdb.__version__, "backend": backend, "lits": st.lits,
                                     "device": r.device, "reasons": r.reasons, "note": r.note, "tags": st.tags,
                                     "sql": st.sql(0), "sql_rerun": st.sql(1),
                                     "runs": r.runs if r.outcome in R.FAIL else None}, default=str) + "\n")
@@ -263,7 +301,8 @@ def main(argv=None) -> int:
             print(f"   STALE [{s}] {e['area']} {e['mode']}: {e['sql'][:150]}")
         if new:
             R.print_failures(new, max_full=args.max_fail)
-        rc = 1 if (new or stale) else 0
+        nd = R.print_backend_differences(*R.backend_differences(base, results, ver, backend), ver, backend, base=base)
+        rc = 1 if (new or stale or nd) else 0
     else:
         if fails:
             R.print_failures(fails, max_full=args.max_fail)
@@ -282,6 +321,39 @@ def main(argv=None) -> int:
         print(f"baseline written: {args.write_baseline} ({len(base['entries'])} entries)")
     print(f"\nexit {rc}: {len(fails)} DIFFERENT/RAISED statements" + (" (see baseline above)" if args.baseline else ""))
     return rc
+
+
+def merge_baseline(args) -> int:
+    sys.path.insert(0, HERE)
+    from release_gate_lib import report as R
+    results, ver, backend = R.load_results(args.from_results, args.duckdb, args.backend)
+    base = R.load_baseline(args.merge_baseline)
+    before = {s: {b: list(v) for b, v in R.entry_on(e).items()} for s, e in base.get("entries", {}).items()}
+    others, fails_here, passes_here = R.backend_differences(base, results, ver, backend)
+    new, known, stale, stale_flaky, not_run = R.check_baseline(base, results, ver, backend)
+    budgets = collections.Counter(r.mode.split(":")[0] for r in results)
+    print(f"== merge {args.from_results}: DuckDB {ver} on {backend}, {len(results)} records {dict(budgets)}")
+    print(f"   before the merge, for {backend} / {ver}: {len(new)} NEW, {len(known)} known-open, {len(stale)} STALE, "
+          f"{len(stale_flaky)} listed-flaky now passing, {len(not_run)} listed but not run")
+    nd = R.print_backend_differences(others, fails_here, passes_here, ver, backend, base=base)
+    R.write_baseline(args.merge_baseline, base, results, ver, backend,
+                     {"merged_from": os.path.basename(args.from_results), "records": len(results)})
+    after = base["entries"]
+    for r, _x in fails_here + passes_here:      # recorded: later runs list it, and do not fail on it again
+        if r.sid in after:
+            after[r.sid]["backend_difference"] = True
+    with open(args.merge_baseline, "w") as f:
+        json.dump(base, f, indent=1, sort_keys=True, ensure_ascii=False)
+        f.write("\n")
+    added = [s for s in after if s not in before]
+    extended = [s for s in after if s in before and backend not in before[s] and backend in R.entry_on(after[s])]
+    dropped = [s for s in before if s not in after]
+    print(f"   merged: {len(added)} entries added (fail only on {backend}), {len(extended)} entries now also list "
+          f"{backend}, {len(dropped)} entries removed (pass everywhere they were listed), "
+          f"{len(after)} entries in {args.merge_baseline}")
+    if nd:
+        print(f"\nexit 1: {nd} backend difference(s) above; recorded per backend, each needs a look")
+    return 1 if nd else 0
 
 
 if __name__ == "__main__":

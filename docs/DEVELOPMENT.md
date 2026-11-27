@@ -143,7 +143,16 @@ float ops, set before the statement and between its executions through each of
 those handles and `SET GLOBAL`), `warm` (one connection, decisions kept across
 statements), `cursor` (each statement on a fresh `con.cursor()`), `shipped`
 (`gpudb.connect()` defaults over a 1.1M-row table, waiting for the background
-upload). Native mirrors the wrapper's handles, so a setting or a write reaches
+upload). Four more keep the areas an independent review found covered:
+`review` (statements run one after the other on one connection with decisions
+kept: literals that differ only by whitespace inside a quoted or dollar-quoted
+string or a quoted identifier, DATE / TIMESTAMP spellings DuckDB rejects, a
+FILTER whose aggregate input raises for the rows it filters out, joins whose ON
+clause holds a literal, one of which empties the join), `review-lazy` (those
+joins through `sql()`), `write-read` (a `sql()` relation read, written under and
+read again; a write through `from_query()`), `interrupt` (every helper query the
+wrapper makes while routing a statement interrupted in turn: the interrupt must
+reach the caller and leave no decline behind). Native mirrors the wrapper's handles, so a setting or a write reaches
 the expected answer exactly where plain DuckDB makes it reach.
 
 **Running it.**
@@ -154,6 +163,7 @@ python3 scripts/release_gate.py --full                  # 32,335 tasks, ~27 min:
 python3 scripts/release_gate.py --quick --baseline scripts/release_gate_baseline.json
 python3 scripts/release_gate.py --wrapper ../other/python   # gate another checkout's wrapper
 python3 scripts/release_gate.py --list                  # task counts only
+python3 scripts/release_gate_selftest.py                # the gate's own judgement (no extension needed)
 ```
 
 It needs the extension (a local build or `GPUDB_EXTENSION_PATH`) and runs
@@ -183,7 +193,23 @@ this version and backend, and on a listed entry that ran and PASSED (the fix
 merged: remove the entry). `--write-baseline FILE` records the current run into
 FILE (adding this version to failing entries, dropping it from passing ones,
 removing entries left with no version); review the diff before committing it.
-Entries from the timing-dependent modes (`background`, `shipped`, `settings`,
+An entry records where it fails per backend (`"on": {"METAL": ["1.5.6",
+"2.0.1"], "CUDA": ["2.0.1"]}`) and is matched only on a backend it lists, under
+that backend's versions; NEW, STALE and "listed but not run" are counted for the
+backend the gate runs on. A run on the other machine is recorded without
+re-running anything:
+
+```bash
+python3 scripts/release_gate.py --merge-baseline scripts/release_gate_baseline.json --from cuda-full.jsonl
+```
+
+(the `--out` file of that run; it carries its DuckDB version and backend). A
+statement that fails on one backend and passes on the other is a backend
+difference: both a run with `--baseline` and the merge print it in a banner and
+exit 1 until a merge has recorded it (on the backend that fails only, marked
+`backend_difference`); from then on it is listed in one line and is a known
+defect of that backend. Compare `--full`
+runs on both sides; a `--quick` run did not run most statements. Entries from the timing-dependent modes (`background`, `shipped`, `settings`,
 where whether the device answers depends on an upload finishing in time) are
 marked `flaky` and only reported when they pass. The baseline shrinks to empty as the
 fixes merge; it is never a place to park a new failure.

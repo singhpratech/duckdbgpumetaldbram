@@ -199,6 +199,9 @@ class Stmt:
     # alias of that name, or the column itself when it is an output). Which one
     # DuckDB binds is DuckDB's business; ties are excused only under one of them.
     alt_positions: Optional[List[List[int]]] = None
+    # the ORDER BY key is not a function of the outputs (see the name hazard):
+    # under a LIMIT any rows of the full answer, as many as native returned, are one
+    order_free: bool = False
     mode_sid: Dict[str, str] = field(default_factory=dict)
 
     def sql(self, k: int = 0, table_map: Optional[Dict[str, str]] = None) -> str:
@@ -471,6 +474,7 @@ def render(t: Dict[str, object], rng: random.Random, family: str = "pairwise") -
     key_pos = list(range(nk))
     ob, lim, positions, total = "", "", None, False
     alt_positions = None
+    order_free = False
     single_row = form == "global" and form != "union_all"
     if form == "topk" and order in ("none", "key_asc", "key_desc", "key_desc_nf", "key_asc_nl", "key_default",
                                     "ordinal", "all", "all_desc"):
@@ -501,6 +505,18 @@ def render(t: Dict[str, object], rng: random.Random, family: str = "pairwise") -
         tiebreak = rng.random() < 0.5
         ob = " ORDER BY " + r + ((", " + ", ".join(str(j + 1) for j in range(nout))) if tiebreak else "")
         total = tiebreak
+        # Inside an expression (`-x`, `CAST(x AS VARCHAR)`) or qualified, the name
+        # binds the TABLE's column when the table has one, and that column need not
+        # be an output: under SELECT DISTINCT DuckDB then orders by first(x) per
+        # distinct row, which differs run to run (measured on 1.5.6 and 2.0.1: 6 and 8
+        # different orders of one statement, none of them by the output named x).
+        # The order is then not one the outputs determine: the rows are compared as
+        # a multiset, never in order. A parenthesised name `(x)` is not an
+        # expression to the parser and binds the alias first, like a bare one
+        # (measured on both versions), so it keeps the alias's judgement.
+        if mod in ("neg", "cast", "qualified") and bare in {c.lower() for c in COL} \
+                and not any(e.strip('"').lower() == bare for e, _a in items):
+            alt_positions, total, order_free = None, False, True
         positions = None
         if form in ("topk",) or rng.random() < 0.4:
             lim = " LIMIT 5"
@@ -578,7 +594,7 @@ def render(t: Dict[str, object], rng: random.Random, family: str = "pairwise") -
     lits = [tuple(sl.first), tuple(sl.second)]
     st = Stmt(family=family, tags=eff, template=template, lits=lits, positions=positions,
               total=total or single_row, ordered=bool(ob) or single_row,
-              limit_free=free if lim else None, alt_positions=alt_positions)
+              limit_free=free if lim else None, alt_positions=alt_positions, order_free=order_free)
     return st, eff
 
 
@@ -825,3 +841,76 @@ def generate_key_predicates(seed: int) -> List[Stmt]:
             if st is not None:
                 out.append(st)
     return out
+
+
+# ---- review classes (2026-11-27): areas an independent review found, kept covered ----------
+# (family, template, literal set 0, literal set 1, ORDER BY positions, total). The two literal
+# sets of a whitespace family differ ONLY inside a quoted string or a quoted identifier, and are
+# run one after the other on one connection (the `review` mode keeps decisions): a cache key that
+# drops that whitespace answers the second with the first's statement.
+_REVIEW_STMTS = [
+    ("ws-literal", "SELECT k7, count(*), sum(v) FROM ft WHERE c_s = {0} GROUP BY k7 ORDER BY k7", "$$a $$", "$$a  $$", [0], True),
+    ("ws-literal", "SELECT k7, count(*), sum(v) FROM ft WHERE c_s = {0} GROUP BY k7 ORDER BY k7", "$$ $$", "$$  $$", [0], True),
+    ("ws-literal", "SELECT k7, count(*), sum(v) FROM ft WHERE c_s = {0} GROUP BY k7 ORDER BY k7", "'a '", "'a  '", [0], True),
+    ("ws-literal", "SELECT k7, count(*) FROM ft WHERE c_s <> {0} GROUP BY k7 ORDER BY k7", "$tag$ $tag$", "$tag$  $tag$", [0], True),
+    ("ws-literal", "SELECT count(*), sum(v) FROM ft WHERE c_s = {0}", "$$ $$", "$$  $$", None, True),
+    ("ws-literal", "SELECT k7, count_if(c_s = {0}) AS n FROM ft GROUP BY k7 ORDER BY k7", "$$a $$", "$$a  $$", [0], True),
+    ("ws-literal", "SELECT k7, count(*) AS {0} FROM ft GROUP BY k7 ORDER BY k7", '"a b"', '"a  b"', [0], True),
+    ("temporal-text", "SELECT k7, count(*) FROM ft WHERE c_dt > DATE {0} GROUP BY k7 ORDER BY k7", "'2020-01-05'", "'20200105'", [0], True),
+    ("temporal-text", "SELECT k7, count(*) FROM ft WHERE c_dt > DATE {0} GROUP BY k7 ORDER BY k7", "'2020-W02-1'", "'2020-01-05'", [0], True),
+    ("temporal-text", "SELECT count(*), sum(v) FROM ft WHERE c_dt <= DATE {0}", "'20200105'", "'2020-01-05'", None, True),
+    ("temporal-text", "SELECT k7, count(*) FROM ft WHERE c_ts > TIMESTAMP {0} GROUP BY k7 ORDER BY k7",
+     "'2020-01-01 05:00:00'", "'20200101T050000'", [0], True),
+    ("temporal-text", "SELECT k7, count(*) FROM ft WHERE c_dt IN (DATE {0}, DATE '2020-01-07') GROUP BY k7 ORDER BY k7",
+     "'20200106'", "'2020-01-06'", [0], True),
+    ("filter-raise", "SELECT k7, sum(CAST(c_s AS INTEGER)) FILTER (WHERE c_s = {0}) FROM ft GROUP BY k7 ORDER BY k7", "'2'", "'0.1'", [0], True),
+    ("filter-raise", "SELECT count(CAST(c_s AS INTEGER)) FILTER (WHERE c_s IN ({0})) FROM ft", "'2'", "'2', '0.1'", None, True),
+    ("filter-raise", "SELECT k7, count_if(CAST(c_s AS INTEGER) > 1) FILTER (WHERE c_s = {0}) FROM ft GROUP BY k7 ORDER BY k7", "'2'", "'zeta'", [0], True),
+    ("join-on-literal", "SELECT d.grp, count(*), sum(ft.v) FROM ft JOIN du d ON ft.k300 = d.id AND d.dv > {0} GROUP BY d.grp ORDER BY d.grp",
+     "1", "1000", [0], True),
+    ("join-on-literal", "SELECT d.grp, count(*), sum(ft.v) FROM ft JOIN du d ON ft.k300 = d.id AND d.dv > {0} GROUP BY d.grp ORDER BY d.grp",
+     "1000", "1", [0], True),
+    ("join-on-literal", "SELECT count(*), sum(ft.v) FROM ft JOIN du d ON ft.k300 = d.id AND d.name = {0}", "'n3'", "'zzz'", None, True),
+    ("join-on-literal", "SELECT dn.tag, count(*) FROM ft JOIN dn ON ft.k7 = dn.id AND dn.w2 < {0} GROUP BY dn.tag ORDER BY dn.tag",
+     "50", "0", [0], True),
+]
+# statements a write between two reads of one `sql()` relation, or through from_query, must reach
+_WRITE_READ_STMTS = [
+    ("SELECT k7, count(*), sum(v) FROM fw GROUP BY k7 ORDER BY k7", [0], True),
+    ("SELECT count(*), sum(v), min(v), max(v) FROM fw", None, True),
+    ("SELECT c_s, count(*) FROM fw WHERE w < 5 GROUP BY c_s ORDER BY c_s", [0], True),
+    ("SELECT d.grp, sum(fw.v) FROM fw JOIN du d ON fw.k300 = d.id GROUP BY d.grp ORDER BY d.grp", [0], True),
+]
+# statements the interrupt-injection mode routes: every kind of helper query (resolution,
+# serialize, DESCRIBE, statistics, the extension's renderer, a bind probe, an eager upload)
+_INTERRUPT_STMTS = [
+    "SELECT k7, sum(v) FROM ft WHERE x > 3.5 GROUP BY k7",
+    "SELECT k7, kb, count(*), sum(v) FROM ft WHERE c_fl > 0.1 GROUP BY k7, kb",
+    "SELECT sum(v), count(*) FROM ft WHERE c_db < 2e0",
+    "SELECT k7, count_if(x > 5) FROM ft GROUP BY k7 ORDER BY 2 DESC, k7 LIMIT 5",
+    "SELECT c_dt, count(*) FROM ft GROUP BY c_dt ORDER BY c_dt",
+    "SELECT d.grp, sum(ft.v) FROM ft JOIN du d ON ft.k300 = d.id WHERE w < 5 GROUP BY d.grp",
+    "SELECT c_s, count(*) FROM ft WHERE c_s <> 'beta' GROUP BY c_s",
+    "SELECT k7, sum(v) / count(*) AS m FROM ft GROUP BY k7",
+    "SELECT * FROM (SELECT k7, sum(v) AS s FROM ft GROUP BY k7) q WHERE s > 0",
+    "SELECT k300, sum(v) AS s FROM ft GROUP BY k300 ORDER BY s DESC LIMIT 5",
+]
+
+
+def generate_review(seed: int) -> List[Stmt]:
+    out = []
+    for fam, t, a, b, pos, total in _REVIEW_STMTS:
+        out.append(Stmt(family="review:" + fam, tags={"form": "review:" + fam, "key": "-"}, template=t,
+                        lits=[(a,), (b,)], positions=pos, total=total, ordered=True))
+    return out
+
+
+def generate_write_read(seed: int) -> List[Stmt]:
+    return [Stmt(family="review:write-read", tags={"form": "review:write-read", "key": "-"}, template=t,
+                 lits=[(), ()], positions=pos, total=total, ordered=True) for t, pos, total in _WRITE_READ_STMTS]
+
+
+def generate_interrupt(seed: int) -> List[Stmt]:
+    return [Stmt(family="interrupt", tags={"form": "interrupt", "key": "-"}, template=t, lits=[(), ()],
+                 positions=None, total=False, ordered="ORDER BY" in t,
+                 limit_free=t.rsplit(" LIMIT", 1)[0] if " LIMIT" in t else None) for t in _INTERRUPT_STMTS]

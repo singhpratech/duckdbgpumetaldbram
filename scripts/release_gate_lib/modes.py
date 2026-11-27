@@ -41,7 +41,8 @@ def fresh_decisions(g) -> None:
     stay: uploading them again per statement would measure the upload, not
     the answer. Private attributes, read defensively: an older or newer
     wrapper without them simply keeps its cache."""
-    for name in ("_cache", "_nested_cache", "_flat_cache", "_split_cache"):
+    # (_shared / _shared_flat: the family's decisions a connection adopts back, on the root)
+    for name in ("_cache", "_nested_cache", "_flat_cache", "_split_cache", "_shared", "_shared_flat"):
         c = getattr(g, "__dict__", {}).get(name)
         if isinstance(c, dict):
             c.clear()
@@ -227,6 +228,144 @@ class Protocol:
                 except Exception:   # noqa: BLE001
                     pass
         return res
+
+
+class _Injector:
+    """A connection's raw DuckDB handle whose Nth execute() raises what
+    `con.interrupt()` raises there: DuckDB's InterruptException."""
+
+    def __init__(self, raw):
+        self._r, self.n, self.at, self.hit = raw, -1, None, None
+
+    def execute(self, sql, *a, **kw):
+        self.n += 1
+        if self.at is not None and self.n == self.at:
+            self.hit = sql
+            raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+        return self._r.execute(sql, *a, **kw)
+
+    def __getattr__(self, k):
+        return getattr(self._r, k)
+
+
+def _fetch(h, sql: str, api: str):
+    """(Res, relation or None): one execution through `api`, and for 'sql' the relation."""
+    try:
+        if api == "sql":
+            rel = h.sql(sql)
+            rows = rel.fetchall()
+            return Res("rows", rows, list(zip(rel.columns, (str(t) for t in rel.types)))), rel
+        cur = h.execute(sql)
+        return Res("rows", cur.fetchall(), [(d[0], str(d[1])) for d in cur.description]), None
+    except duckdb.Error as e:
+        return Res("dberr", err=str(e).splitlines()[0] if str(e) else "", cls=type(e).__name__), None
+    except Exception as e:      # noqa: BLE001
+        return Res("raise", err=str(e)[:300], cls=f"{type(e).__module__}.{type(e).__name__}"), None
+
+
+def _reread(rel) -> Res:
+    try:
+        return Res("rows", rel.fetchall(), list(zip(rel.columns, (str(t) for t in rel.types))))
+    except duckdb.Error as e:
+        return Res("dberr", err=str(e).splitlines()[0] if str(e) else "", cls=type(e).__name__)
+    except Exception as e:      # noqa: BLE001
+        return Res("raise", err=str(e)[:300], cls=f"{type(e).__module__}.{type(e).__name__}")
+
+
+class ReviewProtocol(Protocol):
+    """The review classes (2026-11-27) that need more than three executions."""
+
+    def _manual(self, res, label, sql, nat: Res, got: Res, lr) -> None:
+        o, why = compare(res.st, nat, got, False, None, False)
+        self._record(res, label, sql, o, why, nat, got, lr or {}, 1)
+
+    def write_read(self, eng: Engine, st, how: str, m: int) -> StmtResult:
+        """how 'reread': one `sql()` relation read, a write through the same
+        connection, the SAME relation read again (native: the same, on its
+        mirror). how 'from_query': a write through `from_query()`, then the
+        statement again."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        gh, nh = eng.g, eng.n
+        fresh_decisions(gh)
+        sql = st.sql(0)
+        w = [data.WRITES_INSERT, data.WRITES_UPDATE, data.WRITES_DELETE][m % 3].replace("{m}", str(m % 89))
+        self.one(res, "first", gh, nh, 0, cache=False)            # decided, and resident
+        if how == "reread":
+            nat1, nrel = _fetch(nh, sql, "sql")
+            got1, grel = _fetch(gh, sql, "sql")
+            self._manual(res, "relation", sql, nat1, got1, _lr_of(gh))
+            try:
+                nh.execute(w)
+            except duckdb.Error as e:
+                res.note = f"write skipped: {e}"
+                return res
+            gh.execute(w)
+            if nrel is not None and grel is not None:
+                self._manual(res, "relation-reread", sql, _reread(nrel), _reread(grel), _lr_of(gh))
+        else:
+            try:
+                nh.from_query(w)
+            except duckdb.Error as e:
+                res.note = f"write skipped: {e}"
+                return res
+            gh.from_query(w)
+            self.one(res, "after-from_query", gh, nh, 0, cache=False)
+            self.one(res, "after-from_query-again", gh, nh, 0, cache=False)
+        return res
+
+    def interrupt(self, make_engine: Callable[[], Engine], st, max_points: int = 400) -> StmtResult:
+        """Every helper query the wrapper makes while it routes the statement,
+        interrupted in turn on a fresh connection: the interrupt must reach the
+        caller as DuckDB's InterruptException, and the next execution must be
+        native's answer, on the device if a clean connection answers it there."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        eng = make_engine()
+        try:
+            nat = run_native(eng.n, sql, False)
+            clean = run_gpu(eng.g, sql, "execute", False)
+            clean_rw = bool((clean.lr or {}).get("rewritten")) and not (clean.lr or {}).get("fallback")
+            self._manual(res, "clean", sql, nat, clean, clean.lr)
+        finally:
+            eng.close()
+        for at in range(max_points):
+            eng = make_engine()
+            try:
+                inj = _Injector(eng.g._raw)
+                eng.g._raw = inj
+                inj.n, inj.at = -1, at
+                got = run_gpu(eng.g, sql, "execute", False)
+                inj.at = None
+                if inj.hit is None:
+                    break                                             # past the last helper query
+                lr = got.lr or {}
+                if not (got.kind == "dberr" and got.cls == "InterruptException"):
+                    self._record(res, f"interrupt@{at}", sql, DIFF,
+                                 f"the interrupt of helper query #{at} did not reach the caller "
+                                 f"({got.kind} {got.cls}): {inj.hit[:120]}", nat, got, lr, 1)
+                    continue
+                after = run_gpu(eng.g, sql, "execute", False)
+                o, why = compare(st, nat, after, False, None, False)
+                alr = after.lr or {}
+                arw = bool(alr.get("rewritten")) and not alr.get("fallback")
+                if o in (DIFF, RAISED):
+                    self._record(res, f"after-interrupt@{at}", sql, o, why, nat, after, alr, 1)
+                elif clean_rw and not arw:
+                    self._record(res, f"after-interrupt@{at}", sql, DIFF,
+                                 f"a lasting decline after an interrupt of helper query #{at} "
+                                 f"({alr.get('reason')}): {inj.hit[:120]}", nat, after, alr, 1)
+                else:
+                    res.device = res.device or arw
+            finally:
+                eng.close()
+        return res
+
+
+def _lr_of(h):
+    try:
+        return h.last_rewrite()
+    except Exception:           # noqa: BLE001
+        return {}
 
 
 def _close(*hs):

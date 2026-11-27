@@ -15,6 +15,7 @@ a TIMESTAMP_NS from its microsecond truncation, or one month from 30 days.
 from __future__ import annotations
 
 import collections
+import re
 import datetime
 import decimal
 import time
@@ -159,7 +160,14 @@ def _fold(c, fold):
 
 
 def cmp_rows(nat: List[tuple], got: List[tuple], ordered: bool, total: bool, positions, nondet: bool,
-             full: Optional[List[tuple]], fold: bool, alt=None, limited: bool = False) -> Tuple[str, str]:
+             full: Optional[List[tuple]], fold: bool, alt=None, limited: bool = False,
+             order_free: bool = False) -> Tuple[str, str]:
+    if order_free and ordered and not total and limited and full is not None and len(nat) == len(got):
+        # the ORDER BY key is not one the outputs determine, and a LIMIT cuts it:
+        # any rows of the full answer, as many as native returned, are an answer
+        if not (collections.Counter(got) - collections.Counter(full)):
+            return (PASS, "") if nat == got else (AMBIG, "rows cut by a LIMIT under an order the outputs do not determine")
+        return DIFF, "rows that are not in native's answer without the LIMIT"
     if positions is None and alt and ordered and not total:
         best = None
         for p in alt:
@@ -220,19 +228,45 @@ def compare(st, nat: Res, got: Res, nondet: bool, full: Optional[Res], fold: boo
     cb = [tuple(canon(v) for v in r) for r in got.rows]
     cf = [tuple(canon(v) for v in r) for r in full.rows] if full is not None and full.kind == "rows" else None
     alt = getattr(st, "alt_positions", None)
-    o, why = cmp_rows(ca, cb, st.ordered, st.total, st.positions, nondet, cf, fold, alt, bool(st.limit_free))
+    o, why = cmp_rows(ca, cb, st.ordered, st.total, st.positions, nondet, cf, fold, alt, bool(st.limit_free),
+                      getattr(st, "order_free", False))
     # The text rows come from a second execution of each relation, so they are
     # compared only where that execution is determined: a total ORDER BY, or no
     # ORDER BY at all (as multisets). A tie at a LIMIT can pick other rows the
     # second time, on either side.
     if o == PASS and nat.text is not None and got.text is not None and (st.total or not st.ordered) \
             and not nondet:
-        ta = [tuple(("S", x) if x is not None else ("N",) for x in r) for r in nat.text]
-        tb = [tuple(("S", x) if x is not None else ("N",) for x in r) for r in got.text]
+        zero = _arbitrary_zero_columns(st, nat.desc)
+        ta = [tuple(_text_cell(x, j in zero) for j, x in enumerate(r)) for r in nat.text]
+        tb = [tuple(_text_cell(x, j in zero) for j, x in enumerate(r)) for r in got.text]
         o2, why2 = cmp_rows(ta, tb, st.ordered, st.total, st.positions, nondet, None, fold, alt)
         if o2 == DIFF:
             return DIFF, "as DuckDB text: " + why2
     return o, why
+
+
+_GROUPING_RE = re.compile(r"\b(?:GROUP\s+BY|DISTINCT|min\s*\(|max\s*\()", re.IGNORECASE)
+
+
+def _arbitrary_zero_columns(st, desc) -> set:
+    """Output columns whose text may spell a zero as `0.0` or `-0.0` at DuckDB's
+    choice: a FLOAT / DOUBLE column of a statement that groups (GROUP BY,
+    DISTINCT, min / max). DuckDB puts 0.0 and -0.0 in one group (they are equal)
+    and prints whichever row it met first, which differs run to run on more
+    than one thread (measured on 2.0.1: one statement printed both). The typed
+    comparison (canon) already treats the two as one value; the text one now
+    does too, there and nowhere else."""
+    if not _GROUPING_RE.search(st.template or ""):
+        return set()
+    return {j for j, (_n, t) in enumerate(desc or []) if str(t).upper() in ("DOUBLE", "FLOAT", "REAL")}
+
+
+def _text_cell(x, zero_arbitrary: bool):
+    if x is None:
+        return ("N",)
+    if zero_arbitrary and x in ("-0.0", "-0"):
+        return ("S", x[1:])
+    return ("S", x)
 
 
 def diff_detail(nat: Res, got: Res) -> str:

@@ -74,6 +74,8 @@ def suspected_areas(res) -> List[str]:
     none of these is the interesting kind."""
     st, mode = res.st, res.mode
     tags = st.tags
+    if st.family.startswith("review:") or st.family == "interrupt":
+        return [st.family]                  # the review classes (2026-11-27) are their own areas
     bad = [r for r in res.runs if r["outcome"] in FAIL]
     text = " ".join(r.get("sql", "") for r in bad)
     sums = " ".join((r.get("native", "") + " " + r.get("gpudb", "")) for r in bad)
@@ -207,11 +209,31 @@ def load_baseline(path: str) -> Dict:
         return json.load(f)
 
 
+def entry_on(e: Dict) -> Dict[str, List[str]]:
+    """Where an entry fails: {backend: [DuckDB versions]}. An entry written before
+    the per-backend form carries `duckdb` and `backend` lists; it fails on each
+    listed backend under each listed version."""
+    if "on" in e:
+        return e["on"]
+    return {b: sorted(e.get("duckdb", [])) for b in e.get("backend", [])}
+
+
+def _set_on(e: Dict, on: Dict[str, List[str]]) -> None:
+    e["on"] = {b: sorted(set(v)) for b, v in sorted(on.items()) if v}
+    # the flat lists stay as a summary for readers; matching uses `on` only
+    e["duckdb"] = sorted({v for vs in e["on"].values() for v in vs})
+    e["backend"] = sorted(e["on"])
+
+
 def _applies(e: Dict, ver: str, backend: str) -> bool:
-    return (not e.get("duckdb") or ver in e["duckdb"]) and (not e.get("backend") or backend in e["backend"])
+    """An entry is matched on the backend the gate runs on only when that backend
+    is listed for it, and under a DuckDB version listed for that backend."""
+    return ver in entry_on(e).get(backend, [])
 
 
 def check_baseline(base: Dict, results, ver: str, backend: str):
+    """NEW, known-open, STALE, listed-flaky-now-passing and listed-but-not-run, all
+    for this backend and DuckDB version only."""
     ran = {r.sid: r for r in results}
     failing = {r.sid: r for r in results if r.outcome in FAIL}
     entries = base.get("entries", {})
@@ -225,6 +247,58 @@ def check_baseline(base: Dict, results, ver: str, backend: str):
     return new, known, stale, stale_flaky, not_run
 
 
+def backend_differences(base: Dict, results, ver: str, backend: str):
+    """Statements whose outcome differs between backends under one DuckDB version:
+    failing here and not listed for another backend that has entries under this
+    version, or listed as failing on another backend and passing here. The
+    baseline lists every failure of a full run, so a backend with entries under
+    `ver` that does not list a statement passed it (or did not run it: a --quick
+    run on one side is not a comparison, and the merge says so)."""
+    entries = base.get("entries", {})
+    others = sorted({b for e in entries.values() for b, vs in entry_on(e).items() if b != backend and ver in vs})
+    fails_here, passes_here = [], []
+    for r in results:
+        e = entries.get(r.sid)
+        on = entry_on(e) if e else {}
+        if r.outcome in FAIL:
+            missing = [b for b in others if ver not in on.get(b, [])]
+            if missing:
+                fails_here.append((r, missing))
+        elif r.outcome != SKIP and e is not None:
+            listed = [b for b in others if ver in on.get(b, [])]
+            if listed:
+                passes_here.append((r, listed))
+    return others, fails_here, passes_here
+
+
+def print_backend_differences(others, fails_here, passes_here, ver: str, backend: str, out=print,
+                              base: Optional[Dict] = None) -> int:
+    """Print the differences; return how many are not yet recorded as such (an
+    entry a merge marked `backend_difference`). A recorded one is listed in one
+    line each and does not fail a run: it is a known defect of one backend."""
+    entries = (base or {}).get("entries", {})
+    known = [(r, x) for r, x in fails_here + passes_here if entries.get(r.sid, {}).get("backend_difference")]
+    fails_here = [(r, x) for r, x in fails_here if not entries.get(r.sid, {}).get("backend_difference")]
+    passes_here = [(r, x) for r, x in passes_here if not entries.get(r.sid, {}).get("backend_difference")]
+    for r, x in known:
+        out(f"   backend difference (recorded) [{r.sid}] {r.mode}: {r.outcome} on {backend}, other side {', '.join(x)}")
+    n = len(fails_here) + len(passes_here)
+    if not n:
+        out(f"\n== backends: no statement differs between {backend} and {others or 'no other backend'} "
+            f"under DuckDB {ver}")
+        return 0
+    bar = "!" * 100
+    out(f"\n{bar}\n!! BACKEND DIFFERENCES under DuckDB {ver}: {n} statement(s) fail on one backend and pass "
+        f"on another.\n!! These are not merged as ordinary known-open failures: each is a defect of one backend "
+        f"(or a gate artefact that depends on the backend) and needs a look.\n{bar}")
+    for r, missing in fails_here:
+        out(f"   [{r.sid}] {r.mode}: {r.outcome} on {backend}, passes on {', '.join(missing)}: {r.st.sql(0)[:200]}")
+    for r, listed in passes_here:
+        out(f"   [{r.sid}] {r.mode}: passes on {backend}, listed failing on {', '.join(listed)}: {r.st.sql(0)[:200]}")
+    out(bar)
+    return n
+
+
 def write_baseline(path: str, base: Dict, results, ver: str, backend: str, meta: Dict) -> Dict:
     entries = base.setdefault("entries", {})
     areas = base.setdefault("areas", {})
@@ -234,20 +308,65 @@ def write_baseline(path: str, base: Dict, results, ver: str, backend: str, meta:
         if r.outcome in FAIL:
             a = suspected_areas(r)[0]
             if e is None:
-                bad = next((x for x in r.runs if x["outcome"] in FAIL), {})
-                e = entries[s] = {"area": a, "mode": r.mode, "outcome": r.outcome, "sql": bad.get("sql", ""),
-                                  "duckdb": [], "backend": [], "flaky": r.mode.split(":")[0] in TIMING_MODES}
-            for k, v in (("duckdb", ver), ("backend", backend)):
-                if v not in e[k]:
-                    e[k].append(v)
-                    e[k].sort()
+                bad = next((x for x in (r.runs or []) if x["outcome"] in FAIL), {})
+                e = entries[s] = {"area": a, "mode": r.mode, "outcome": r.outcome,
+                                  "sql": bad.get("sql", "") or r.st.sql(0),
+                                  "flaky": r.mode.split(":")[0] in TIMING_MODES}
+            on = {b: list(v) for b, v in entry_on(e).items()}
+            on.setdefault(backend, [])
+            if ver not in on[backend]:
+                on[backend].append(ver)
+            _set_on(e, on)
             areas.setdefault(e["area"], {"fix": "unknown: investigate", "open": True})
         elif e is not None and r.outcome != SKIP and _applies(e, ver, backend):
-            e["duckdb"] = [v for v in e["duckdb"] if v != ver]
-            if not e["duckdb"]:
+            on = {b: [x for x in v if not (b == backend and x == ver)] for b, v in entry_on(e).items()}
+            _set_on(e, on)
+            if not e["on"]:
                 del entries[s]
     base["generated_by"] = meta
+    base.setdefault("runs_merged", {})[f"{backend} {ver}"] = meta
     with open(path, "w") as f:
         json.dump(base, f, indent=1, sort_keys=True, ensure_ascii=False)
         f.write("\n")
     return base
+
+
+# ---- a results file (--out) read back, for --merge-baseline ----------------------------------------
+class _StmtRecord:
+    def __init__(self, d: Dict):
+        self.family = d.get("family", "")
+        self.tags = d.get("tags") or {}
+        self.lits = [tuple(x) for x in (d.get("lits") or [])]
+        self._sql = (d.get("sql", ""), d.get("sql_rerun", ""))
+
+    def sql(self, k: int = 0, table_map=None) -> str:
+        return self._sql[k]
+
+
+class ResultRecord:
+    def __init__(self, d: Dict):
+        self.sid, self.mode, self.outcome = d["sid"], d["mode"], d["outcome"]
+        self.runs = d.get("runs") or []
+        self.st = _StmtRecord(d)
+
+
+def load_results(path: str, ver: Optional[str] = None, backend: Optional[str] = None):
+    """The records of a results file, and the DuckDB version and backend it ran
+    under (from the records, which carry both since 2026-11-27; `ver` and
+    `backend` name them for an older file, and must agree with a newer one)."""
+    out, seen = [], set()
+    with open(path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            out.append(ResultRecord(d))
+            seen.add((d.get("duckdb") or ver, d.get("backend") or backend))
+    if len(seen) != 1 or None in next(iter(seen), (None, None)):
+        raise SystemExit(f"{path}: cannot tell one DuckDB version and backend from the records ({sorted(map(str, seen))}); "
+                         "name them with --duckdb and --backend")
+    v, b = next(iter(seen))
+    if (ver and ver != v) or (backend and backend != b):
+        raise SystemExit(f"{path}: the records say DuckDB {v} on {b}, not "
+                         f"{('DuckDB ' + ver) if ver else 'DuckDB ' + v} on {backend or b}")
+    return out, v, b
