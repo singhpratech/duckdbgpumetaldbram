@@ -75,7 +75,9 @@ def main() -> int:
     con = gpudb.connect(args.db, read_only=True, residency="eager", memory_budget=args.memory_budget,
                         floor_rows=0 if args.no_thresholds else 1_000_000,
                         thresholds=not args.no_thresholds, log=logs.append)
-    info = con._raw.execute("SELECT gpu_build_info()").fetchone()[0]
+    # read to its end: a result left open on the connection is one DuckDB 2.0
+    # will not run a relation beside (`--path sql`), as natively
+    info = con._raw.execute("SELECT gpu_build_info()").fetchall()[0][0]
     print(f"# TPC-H coverage — {args.db}, {info}, thresholds {'off' if args.no_thresholds else 'on'}, "
           f"path {args.path}, N={args.n}")
     print()

@@ -2315,15 +2315,18 @@ def run():
     con.execute(q).fetchall()
     if con.last_rewrite()["rewritten"]:
         class _FailsOnce:
-            """The raw connection with its next sql() raising — a resident
-            operator that fails for a reason that is not staleness."""
+            """The raw connection with its next sql() of a rewritten statement
+            (it carries its guard, gpu_assert_rows) raising — a resident operator
+            that fails for a reason that is not staleness. The wrapper's own
+            queries during sql() are relations too (§3.3) and pass through."""
 
             def __init__(self, raw):
                 self._raw, self.n = raw, 0
 
             def sql(self, text, **kw):
-                self.n += 1
-                if self.n == 1:
+                if "gpu_assert_rows" in text:
+                    self.n += 1
+                if self.n == 1 and "gpu_assert_rows" in text:
                     raise duckdb.Error("GPUDB_TEST: the resident operator failed")
                 return self._raw.sql(text, **kw)
 
@@ -2492,6 +2495,7 @@ def run():
     describe_checks()
     attached_db_checks()
     statement_effect_checks()
+    users_connection_checks()
     return report()
 
 
@@ -2542,6 +2546,37 @@ def attached_db_checks():
               f"attached: an in-memory database ATTACHed through the {via} is DuckDB's to answer "
               f"({who.last_rewrite()['reason']})")
         con.close()
+    # the watch list is read again at the start of the statement after an ATTACH
+    # (not after the ATTACH itself): a write in between to a file already watched
+    # is still seen, through the root and through a cursor's cursor
+    for via in ("root", "cursor-cursor"):
+        con = gpudb.connect(main, residency="eager", floor_rows=0, thresholds=False)
+        who = con if via == "root" else con.cursor().cursor()
+        who.execute(f"ATTACH '{x}' AS a2")
+        for _ in range(3):
+            who.execute("SELECT s, sum(v) FROM a2.main.t GROUP BY s ORDER BY s").fetchall()
+        z = os.path.join(d, f"z_{via}.db")
+        who.execute(f"ATTACH '{z}' AS a3")                      # marks the watch list
+        raw = duckdb.connect(main, config=cfg)
+        raw.execute("UPDATE a2.t SET v = v + 7 WHERE k = 5")    # before the next statement reads the list
+        want = raw.execute("SELECT s, sum(v) FROM a2.t GROUP BY s ORDER BY s").fetchall()
+        check(who.execute("SELECT s, sum(v) FROM a2.main.t GROUP BY s ORDER BY s").fetchall() == want,
+              f"attached: a write between an ATTACH and the next statement is seen ({via})")
+        raw.close()
+        con.close()
+    # a statement that changes only names leaves the next write's invalidation whole:
+    # a member that decided keeps no stale set when a sibling then writes
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute("CREATE TABLE nw AS SELECT (i % 7)::INTEGER AS k, i::BIGINT AS v FROM range(100000) r(i)")
+    qn = "SELECT k, sum(v) FROM nw GROUP BY k ORDER BY k"
+    for _ in range(3):
+        con.execute(qn).fetchall()
+    sib = con.cursor()
+    sib.execute("CREATE TEMP TABLE nw_other AS SELECT 1 AS a")
+    sib.execute("UPDATE nw SET v = v + 1 WHERE k = 2")
+    check(con.execute(qn).fetchall() == con._raw.execute(qn).fetchall(),
+          "attached: a names-only statement then a sibling's write: the write is seen")
+    con.close()
     con = gpudb.connect(main, residency="eager", floor_rows=0, thresholds=False)
     con.execute(f"ATTACH '{x}' AS ro (READ_ONLY)")
     con.execute("USE ro")
@@ -7967,6 +8002,423 @@ def _rs_frames(con, rs_df):
     except Exception as e:
         r["relation.query"] = ("err", type(e).__name__, str(e))
     return r
+
+
+# ---- the user's connection is the user's (docs/TRANSPARENT_DESIGN.md §3.3) ----
+UC_SETUP = """CREATE TABLE uc AS SELECT (i % 500)::INTEGER AS k, (i % 97)::BIGINT AS v, (i % 7)::INTEGER AS g
+FROM range(60000) r(i);
+CREATE TABLE ul (a INT, b VARCHAR); CREATE SEQUENCE useq; CREATE VIEW uv AS SELECT k, v FROM uc;"""
+UC_AGG = "SELECT k, sum(v) FROM uc GROUP BY k"
+UC_AGG2 = "SELECT g, count(*), sum(v) FROM uc GROUP BY g"
+UC_Q1 = "SELECT k, v FROM uc ORDER BY v, k LIMIT 5"
+# one of every kind of statement DuckDB has, alone and in strings, ending in a
+# query and ending in a statement that is not one
+UC_KINDS = [
+    "SELECT 42 AS x", UC_Q1, UC_AGG, "WITH a AS (SELECT 1 AS x) SELECT * FROM a", "VALUES (1), (2)", "FROM uc LIMIT 2",
+    "INSERT INTO ul VALUES (1, 'a')", "INSERT INTO ul VALUES (2, 'b') RETURNING a", "UPDATE ul SET a = 3",
+    "DELETE FROM ul", "TRUNCATE ul", "CREATE TABLE uc2 AS SELECT 1 AS a", "CREATE TEMP TABLE ut (a INT)",
+    "CREATE VIEW uv2 AS SELECT 1 AS a", "DROP VIEW uv", "ALTER TABLE ul ADD COLUMN c INT", "CREATE INDEX ui ON uc(k)",
+    "CREATE SCHEMA us", "CREATE MACRO um2(a) AS a", "COMMENT ON TABLE ul IS 'x'",
+    "SET threads = 2", "SET default_order = 'desc'", "RESET default_order", "SET VARIABLE vv = 3", "USE memory",
+    "PRAGMA table_info('uc')", "PRAGMA show_tables", "PRAGMA version", "PRAGMA database_list", "PRAGMA threads = 2",
+    "SHOW TABLES", "DESCRIBE uc", "EXPLAIN SELECT 1", "CALL pragma_table_info('uc')", "BEGIN", "CHECKPOINT",
+    "ANALYZE", "SELECT nextval('useq')", "PREPARE up AS SELECT 2", "SELECT * FROM nope", "SELEC 1",
+    "SELECT 1; SELECT 2", "SET default_order = 'desc'; SELECT 42 AS x", "SET threads = 2; SET default_order = 'asc'",
+    "USE memory; SELECT 44 AS x", "ATTACH ':memory:' AS um1; SELECT 55 AS x",
+    "SET VARIABLE vv = 3; SELECT getvariable('vv') AS x", "LOAD json; SELECT 50 AS x",
+    "SELECT 1; INSERT INTO ul VALUES (5, 'e')", "UPDATE ul SET a = 1; SELECT 7 AS x",
+    "SET GLOBAL threads = 2; SELECT 8 AS x", "DETACH DATABASE IF EXISTS nosuch; SELECT 9 AS x",
+    "PREPARE up2 AS SELECT 2; EXECUTE up2", "SET default_order = 'desc'; " + UC_AGG + " ORDER BY k LIMIT 3",
+    "CREATE TABLE uc3 AS SELECT 1 AS a; SET threads = 2",
+]
+
+
+def _uc_pair(default=False):
+    ref = duckdb.connect()
+    ref.execute(UC_SETUP)
+    con = gpudb.connect() if default else gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(UC_SETUP)
+    return con, ref
+
+
+def _uc_desc(c):
+    try:
+        return [(x[0], str(x[1])) for x in c.description] if c.description else None
+    except Exception as e:                       # noqa: BLE001
+        return "raised " + type(e).__name__
+
+
+def _uc_after(c):
+    """What the user reads on the connection now: its description, its rowcount,
+    and the next row."""
+    d = _uc_desc(c)
+    try:
+        rc = c.rowcount
+    except Exception as e:                       # noqa: BLE001
+        rc = "raised " + type(e).__name__
+    try:
+        nxt = c.fetchone()
+    except Exception as e:                       # noqa: BLE001
+        nxt = "raised " + type(e).__name__
+    return d, rc, nxt
+
+
+def _uc_kind(c, sql, how):
+    """One statement through `how`, and everything the user can read after it."""
+    try:
+        if how == "sql":
+            r = c.sql(sql)
+            if r is None:
+                return ("none",) + _uc_after(c)
+            return ("rel", list(r.columns), [str(t) for t in r.types], sorted(map(repr, r.fetchall())))
+        t = c.cursor() if how == "cursor" else c
+        t.execute(sql)
+        d, rc = _uc_desc(t), t.rowcount
+        rows = t.fetchall()
+        rows = sorted(map(repr, rows)) if sql == UC_AGG else list(map(repr, rows))
+        return ("rows", d, rc, rows, t.fetchone())
+    except duckdb.Error as e:
+        return ("err", type(e).__name__)
+
+
+def _uc_first(c, kind):
+    if kind == "exec":
+        c.execute(UC_Q1)
+    elif kind == "exec+fetchone":
+        c.execute(UC_Q1)
+        c.fetchone()
+    elif kind == "exec+fetchmany":
+        c.execute(UC_Q1)
+        c.fetchmany(2)
+    elif kind == "exec+fetchall":
+        c.execute(UC_Q1)
+        c.fetchall()
+    elif kind == "insert":
+        c.execute("INSERT INTO ul VALUES (7, 'q')")
+    elif kind == "ddl":
+        c.execute("CREATE TABLE ux AS SELECT 3 AS a")
+    elif kind == "pragma+fetchone":
+        c.execute("PRAGMA table_info('uc')")
+        c.fetchone()
+
+
+def _uc_second(c, kind, wrapper):
+    try:
+        if kind == "sql agg":
+            return sorted(map(repr, c.sql(UC_AGG).fetchall()))
+        if kind == "sql agg cold":
+            return sorted(map(repr, c.sql(UC_AGG2).fetchall()))
+        if kind == "sql lazy":
+            c.sql(UC_AGG)
+            return "bound"
+        if kind == "execute agg":
+            return sorted(map(repr, c.execute(UC_AGG).fetchall()))
+        if kind == "sql insert":
+            c.sql("INSERT INTO ul VALUES (8, 'r')")
+            return "ran"
+        if kind == "cursor agg":
+            cur = c.cursor()
+            out = sorted(map(repr, cur.execute(UC_AGG).fetchall()))
+            cur.close()
+            return out
+        if kind == "executemany":
+            c.executemany("INSERT INTO ul VALUES (?, ?)", [[1, "a"], [2, "b"]])
+            return "ran"
+        if kind == "register":
+            c.register("urel", c.sql("SELECT 1 AS one"))
+            return "ran"
+        if kind == "memory":
+            if wrapper:
+                c.memory()
+            return "ran"
+    except duckdb.Error as e:
+        return "raised " + type(e).__name__
+
+
+def _uc_fd_capture(fn):
+    """What DuckDB itself prints while fn() runs: the profiler writes its tree
+    to file descriptor 2 through C stdio, so that is what is captured."""
+    import ctypes
+    import tempfile
+    libc = ctypes.CDLL(None)
+    sys.stderr.flush()
+    libc.fflush(None)
+    saved = os.dup(2)
+    with tempfile.TemporaryFile(mode="w+b") as f:
+        os.dup2(f.fileno(), 2)
+        try:
+            fn()
+        finally:
+            sys.stderr.flush()
+            libc.fflush(None)
+            os.dup2(saved, 2)
+            os.close(saved)
+        f.seek(0)
+        return f.read().decode("utf-8", "replace")
+
+
+class _UcCounting:
+    """`Connection._raw` with every query counted: on the connection itself,
+    and on each cursor made from it (the wrapper's side cursors)."""
+
+    def __init__(self, raw):
+        self._r, self.main, self.side = raw, [], []
+
+    def execute(self, sql, *a, **kw):
+        self.main.append(sql if isinstance(sql, str) else repr(sql))
+        return self._r.execute(sql, *a, **kw)
+
+    def cursor(self):
+        outer = self
+
+        class _Cur:
+            def __init__(self, cur):
+                self._c = cur
+
+            def execute(self, sql, *a, **kw):
+                outer.side.append(sql)
+                return self._c.execute(sql, *a, **kw)
+
+            def __getattr__(self, k):
+                return getattr(self._c, k)
+        return _Cur(self._r.cursor())
+
+    def __getattr__(self, k):
+        return getattr(self._r, k)
+
+
+def users_connection_checks():
+    """§3.3: the user's connection is the user's. What a statement returns
+    through the wrapper — rows, description, rowcount, what the next fetch
+    returns, errors — is what DuckDB returns, for every kind of statement; a
+    result the user is still reading is not discarded by anything the wrapper
+    runs; nothing runs after the user's statement; profiling and query logging
+    see the user's statements only; nothing runs inside a user's transaction;
+    a write costs one query (its own) when nothing is resident, and still stops
+    a resident set answering through a relation built before it."""
+    print("== the user's connection is the user's: results, profiling, logging, transactions (§3.3)")
+    # 1. every kind of statement, through execute() (connection and cursor) and sql(),
+    #    with the shipped defaults and with every shape routed (floor 0, eager)
+    for default in (True, False):
+        bad = []
+        for kind in UC_KINDS:
+            for how in ("execute", "cursor", "sql"):
+                if default and how != "execute":
+                    continue
+                con, ref = _uc_pair(default)
+                if not default:
+                    con.execute(UC_AGG).fetchall()          # a resident set, so the device path is live
+                    ref.execute(UC_AGG).fetchall()
+                got, want = _uc_kind(con, kind, how), _uc_kind(ref, kind, how)
+                if got != want:
+                    bad.append((how, kind, str(want)[:160], str(got)[:160]))
+                con.close()
+                ref.close()
+        for b in bad[:6]:
+            print("     differs:", b)
+        check(not bad, f"every kind of statement ({len(UC_KINDS)}), {'shipped defaults' if default else 'every shape routed'}"
+                       f": description, rowcount, rows and the next fetch are native's ({len(bad)} differ)")
+
+    # 2. a result still being read: every first statement x every second call, then
+    #    what the first result still gives — and normal use stays on the device
+    firsts = ("exec", "exec+fetchone", "exec+fetchmany", "exec+fetchall", "insert", "ddl", "pragma+fetchone")
+    seconds = ("sql agg", "sql agg cold", "sql lazy", "execute agg", "sql insert", "cursor agg", "executemany",
+               "register", "memory")
+    bad, device = [], []
+    for f in firsts:
+        for s in seconds:
+            con, ref = _uc_pair(False)
+            con.execute(UC_AGG).fetchall()
+            ref.execute(UC_AGG).fetchall()
+            out = []
+            for c, w in ((ref, False), (con, True)):
+                _uc_first(c, f)
+                second = _uc_second(c, s, w)
+                d, rc, nxt = _uc_after(c)
+                try:
+                    rest = c.fetchall()
+                except Exception as e:           # noqa: BLE001
+                    rest = "raised " + type(e).__name__
+                out.append((second, d, rc, nxt, rest))
+            if out[0] != out[1]:
+                bad.append((f, s, str(out[0])[:200], str(out[1])[:200]))
+            if s in ("sql agg", "execute agg") and f in ("exec+fetchall", "insert", "ddl") \
+                    and not str(out[1][0]).startswith("raised"):
+                lr = con.last_rewrite()
+                if not lr["rewritten"]:
+                    device.append((f, s, lr["reason"]))
+            con.close()
+            ref.close()
+    for b in bad[:6]:
+        print("     differs:", b)
+    check(not bad, f"a result being read: {len(firsts)} x {len(seconds)} sequences match native "
+                   f"(the result, its description and what the next fetch returns; {len(bad)} differ)")
+    if has_device(gpudb.connect()):
+        check(not device, f"... and a result read to its end, or a count, does not keep a statement off the device "
+                          f"({device[:3]})")
+
+    # 3. a multi-statement string and a PRAGMA return the last statement's result,
+    #    also through a cursor of the shipped defaults (the settings read is the cursor's own)
+    con, ref = _uc_pair(True)
+    bad = []
+    for sql in ("PRAGMA table_info('uc')", "SET default_order = 'desc'; SELECT 42 AS x", "SET threads = 2; SET threads = 3"):
+        for c, r in ((con.cursor(), ref.cursor()), (con, ref)):
+            got, want = _uc_kind(c, sql, "execute"), _uc_kind(r, sql, "execute")
+            if got != want:
+                bad.append((sql, want, got))
+    check(not bad, f"PRAGMA and multi-statement strings through a connection and a cursor: native's result ({bad[:2]})")
+    con.close()
+    ref.close()
+
+    # 4. profiling: what DuckDB profiles is the user's statements, and nothing else
+    stmts = ["SELECT 1 AS one", UC_AGG, "INSERT INTO ul VALUES (1, 'x')", "PRAGMA version", UC_AGG2,
+             "SET default_order = 'desc'", UC_AGG + " ORDER BY k LIMIT 3", "SELECT 2 AS two"]
+    counts = []
+    for which in ("native", "gpudb"):
+        con, ref = _uc_pair(False)
+        c = ref if which == "native" else con
+        c.execute(UC_AGG).fetchall()
+
+        def run_profiled():
+            c.execute("PRAGMA enable_profiling")
+            for s in stmts:
+                c.execute(s).fetchall()
+            c.sql(UC_AGG).fetchall()
+            c.execute("PRAGMA disable_profiling")
+        text = _uc_fd_capture(run_profiled)
+        counts.append(text.count("Total Time"))
+        if which == "gpudb":
+            c.execute(UC_AGG).fetchall()
+            lr = c.last_rewrite()
+            check(lr["rewritten"] or not has_device(c),
+                  f"profiling off again: the device answers again ({lr['reason']})")
+        con.close()
+        ref.close()
+    check(counts[0] == counts[1] and counts[0] > 0,
+          f"profiling: DuckDB profiles exactly the user's statements (native {counts[0]}, gpudb {counts[1]})")
+
+    # 5. query logging: duckdb_logs holds the user's statements only
+    logs = []
+    for which in ("native", "gpudb"):
+        con, ref = _uc_pair(False)
+        c = ref if which == "native" else con
+        c.execute(UC_AGG).fetchall()
+        c.execute("CALL enable_logging()")
+        for s in ["SELECT 1 AS one", UC_AGG, "PRAGMA version", UC_AGG2, "SET default_order = 'desc'",
+                  UC_AGG + " ORDER BY k LIMIT 3"]:
+            c.execute(s).fetchall()
+        c.sql(UC_AGG).fetchall()
+        logs.append([r[0] for r in c.execute("SELECT message FROM duckdb_logs() WHERE type = 'QueryLog'").fetchall()
+                     if "duckdb_logs" not in r[0]])
+        c.execute("CALL disable_logging()")
+        if which == "gpudb":
+            c.execute(UC_AGG + " ORDER BY k LIMIT 3").fetchall()
+            c.execute(UC_AGG + " ORDER BY k LIMIT 3").fetchall()
+            lr = c.last_rewrite()
+            check(lr["rewritten"] or not has_device(c), f"logging off again: the device answers again ({lr['reason']})")
+        con.close()
+        ref.close()
+    check(logs[0] == logs[1], f"query logging: duckdb_logs holds the user's statements only "
+                              f"(native {len(logs[0])}, gpudb {len(logs[1])}: "
+                              f"{[m[:50] for m in logs[1] if m not in logs[0]][:3]})")
+
+    # 6. inside a transaction nothing of the wrapper's runs on the user's connection (a
+    #    query that failed there would abort the user's transaction), and a write in
+    #    autocommit costs its own query and nothing else when nothing is resident
+    con, ref = _uc_pair(False)
+    con.execute(UC_AGG).fetchall()
+    counted = _UcCounting(con._raw)
+    con._raw = counted
+    user = ["BEGIN", UC_AGG, "INSERT INTO ul VALUES (1, 'x')", "CREATE TABLE ut2 AS SELECT * FROM uc",
+            "SELECT k, sum(v) FROM ut2 GROUP BY k", "SELECT 1", UC_Q1, "COMMIT"]
+    for s in user:
+        con.execute(s).fetchall()
+    check(counted.main == user, f"inside a transaction: only the user's statements run on the connection "
+                                f"({[q[:40] for q in counted.main if q not in user][:3]})")
+    check(con.execute("SELECT count(*) FROM ut2").fetchall() == [(60000,)], "... and the transaction committed whole")
+    con.execute("DROP TABLE ut2")                     # nothing is resident after a write and a DDL
+    del counted.main[:], counted.side[:]
+    for i in range(50):
+        con.execute("INSERT INTO ul VALUES (?, 'y')", [i])
+        con.execute("UPDATE ul SET a = a + 1 WHERE a < 0")
+    check(len(counted.main) == 100 and not counted.side,
+          f"a DML loop with nothing resident: one query per statement, its own ({len(counted.main)} on the "
+          f"connection, {len(counted.side)} on side cursors for 100 statements)")
+    con._raw = counted._r
+    con.close()
+    ref.close()
+
+    # 7. a write still stops a resident set answering through a relation built before it,
+    #    and through a sibling cursor — on every round, not only the first after a clean state
+    con, ref = _uc_pair(False)
+    if has_device(con):
+        cur = con.cursor()
+        for rnd in range(3):
+            con.execute(UC_AGG).fetchall()
+            got = con.execute(UC_AGG).fetchall()
+            check(con.last_rewrite()["rewritten"], f"write round {rnd}: the set answers before the write")
+            cur.execute(UC_AGG).fetchall()
+            old = sorted(got)
+            rel = con.sql(UC_AGG)
+            for c in (con, ref):
+                c.execute(f"UPDATE uc SET v = v + 1 WHERE k = {rnd}")     # the same row count
+            want = sorted(ref.execute(UC_AGG).fetchall())
+            try:
+                seen = sorted(rel.fetchall())
+                ok = seen == want
+            except duckdb.Error as e:                 # the relation's guard: KNOWN_ISSUES.md
+                ok, seen = True, type(e).__name__
+            check(ok and seen != old, f"write round {rnd}: a relation built before the write does not answer "
+                                      f"from the old set ({str(seen)[:60]})")
+            check(sorted(cur.execute(UC_AGG).fetchall()) == want,
+                  f"write round {rnd}: a sibling cursor answers the new data")
+            for _ in range(5):
+                con.execute("INSERT INTO ul VALUES (1, 'z')")          # a DML loop between rounds
+        cur.close()
+    con.close()
+    ref.close()
+
+    # 8. what a statement makes necessary is done at the start of the next one that needs it,
+    #    and an interrupt there leaves the mark for the one after
+    con, ref = _uc_pair(False)
+    q = UC_AGG + " ORDER BY k LIMIT 3"
+    con.execute(q).fetchall()
+    for c in (con, ref):
+        c.execute("SET default_order = 'desc'")
+    check(con.__dict__.get("_settings_dirty", False), "after a SET: the settings are marked, not read")
+
+    class _InterruptSettings:
+        def __init__(self, raw):
+            self._r, self.left = raw, 1
+
+        def execute(self, sql, *a, **kw):
+            if self.left and isinstance(sql, str) and "current_setting" in sql:
+                self.left = 0
+                raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+            return self._r.execute(sql, *a, **kw)
+
+        def __getattr__(self, k):
+            return getattr(self._r, k)
+    real = con._raw
+    con._raw = _InterruptSettings(real)
+    try:
+        con.execute(q).fetchall()
+        raised = False
+    except duckdb.InterruptException:
+        raised = True
+    con._raw = real
+    marked = con.__dict__.get("_settings_dirty", False)
+    check(raised and marked, f"an interrupt during the deferred settings read reaches the caller "
+                             f"and leaves the mark (raised={raised}, marked={marked})")
+    got = con.execute(q).fetchall()
+    con.execute(q).fetchall()
+    got2 = con.execute(q).fetchall()
+    want = ref.execute(q).fetchall()
+    check(got == want and got2 == want and (con.last_rewrite()["rewritten"] or not has_device(con)),
+          f"... and the next statement reads them: native's rows under the new order, on the device "
+          f"({con.last_rewrite()['reason']})")
+    con.close()
+    ref.close()
 
 
 def report():

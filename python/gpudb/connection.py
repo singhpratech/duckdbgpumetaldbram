@@ -369,11 +369,136 @@ def _name_scope(settings) -> tuple:
     return db, tuple(e if "." in e else f"{db}.{e}" for e in entries)
 
 
+def _scope_after(text: str, settings) -> Optional[tuple]:
+    """The lookup scope (`_name_scope`) a USE or a SET search_path / schema
+    leaves, read from its text; None when the text is not one this follows."""
+    st = dict(settings or {})
+    if not st:
+        return None
+    t = (text or "").strip().rstrip(";").strip()
+    m = re.match(r'(?i)^USE\s+("?)([^".\s]+)\1(?:\s*\.\s*("?)([^".\s]+)\3)?\s*$', t)
+    if m:
+        db, sch = m.group(2), m.group(4) or "main"
+        return db, (f"{db}.{sch}",)
+    m = re.match(r"(?i)^(?:SET|RESET)\s+(?:(?:SESSION|LOCAL|GLOBAL)\s+)?(search_path|schema)\s*(?:(?:=|\bTO\b)\s*'([^']*)')?\s*$", t)
+    if not m:
+        return None
+    st["search_path"] = m.group(2) or ""
+    return _name_scope(st)
+
+
 def _q(s: str) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 _DEFAULT_EXPRESSION_DEPTH = 1000
 _TEMP_RE = re.compile(r"\btemp(?:orary)?\b", re.IGNORECASE)
 _ORDER_RE = re.compile(r"\b(?:ORDER\s+BY|LIMIT)\b", re.IGNORECASE)
+
+
+# ---- the user's connection is the user's (§3.3, "What runs on the user's connection") ----
+#
+# A DuckDB connection holds ONE result: the last statement's, which the user
+# reads with fetchone / fetchall / df / description / rowcount. Anything the
+# wrapper itself executes there replaces it. So nothing is executed there after
+# the user's statement (what a statement makes necessary is marked and done at
+# the start of the next statement that needs it), and nothing before it that
+# could discard a result the user is still reading:
+#
+#   * `execute()`: the user's own statement replaces the result once DuckDB
+#     parses it (measured on 1.5.6, 2.0.0, 2.0.1: a bind error, a parameter
+#     error, a conversion error all leave "No open result set"), so the
+#     wrapper's queries may run first — after the text is known to parse.
+#   * `sql()` (`query`, `from_query`): native leaves the result alone (a SELECT
+#     relation is only bound). The wrapper's queries run as RELATIONS on the
+#     user's connection (`_QuietConn`), which keep a materialised result and its
+#     description; a result DuckDB is still streaming is the one thing they
+#     cannot keep: on 2.0 DuckDB refuses (ResourceInUseException, raised here as
+#     `_ResultPending`), on 1.5 it drops one nothing was fetched from yet
+#     (`Connection._r_fresh`). In both cases the statement goes to DuckDB
+#     untouched and DuckDB's own behaviour is what the caller sees.
+#
+# Statement types whose result DuckDB materialises (measured with a relation
+# executed between the statement and its fetch on 1.5.6 and 2.0.1: rows and
+# description kept). Every other type — SELECT, EXPLAIN, PRAGMA, EXECUTE, MULTI
+# (PIVOT) — streams on at least one of them.
+_MATERIALISED_TYPES = frozenset(("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "SET", "TRANSACTION",
+                                 "VACUUM", "COPY", "EXPORT", "ATTACH", "DETACH", "LOAD", "PREPARE", "CALL"))
+# what the user reads the connection's result with; a call of any of them means
+# the result is no longer one nothing was fetched from (`_r_fresh`)
+_RESULT_READS = frozenset(("fetchone", "fetchmany", "fetchall", "fetchnumpy", "fetchdf", "df", "fetch_df",
+                           "fetch_df_chunk", "fetch_arrow_table", "arrow", "pl", "torch", "tf",
+                           "fetch_record_batch", "fetch_arrow_reader", "to_arrow_reader", "to_arrow_table",
+                           "fetch_record_batch_reader"))
+# a statement that can turn profiling or query logging on or off: what is profiled
+# or logged is what ran, so while either is on the wrapper runs nothing of its own
+# on the user's connection (§3.3)
+_OBSERVER_RE = re.compile(
+    r"(?:^|;)\s*(?P<verb>PRAGMA|SET|RESET)\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?"
+    r"(?P<name>enable_profil\w*|disable_profil\w*|enable_logging)\b(?P<value>\s*(?:=|\bTO\b)\s*'?\w*)?"
+    r"|\b(?P<fn>enable_logging|disable_logging)\s*\(", re.IGNORECASE | re.MULTILINE)
+_GPU_NAME_RE = re.compile(r"gpu_", re.IGNORECASE)
+# §5.4: the extension's registry is the process's. [0] moves whenever anything may
+# have become resident (a decision reached residency, a set was put back in the
+# queue, a statement named a gpu_ function); [1] is [0] as it stood before the last
+# `gpu_invalidate('gpudb:v1')` that succeeded. Equal: nothing can be resident, and a
+# write has nothing to drop on the device.
+_DEVICE = [0, 0]
+_QUIET = threading.local()        # .conn: the Connection whose `sql()` is routing on this thread
+
+
+class _ResultPending(duckdb.InterruptException):
+    """A query the wrapper ran as a relation while `sql()` routed met a result
+    DuckDB is still streaming on the user's connection. It travels the path an
+    interrupt does — every handler lets it through and nothing half-learned is
+    kept — and `sql()` hands the statement to DuckDB untouched."""
+
+
+class _QuietResult:
+    """What `execute()` returns for a query run through `_QuietConn`: its rows,
+    read to the end when it ran."""
+    __slots__ = ("_rows", "description")
+
+    def __init__(self, rows, description):
+        self._rows, self.description = list(rows), description
+
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchmany(self, size=1):
+        rows, self._rows = self._rows[:size], self._rows[size:]
+        return rows
+
+
+class _QuietConn:
+    """`Connection._raw` while that connection's `sql()` routes a statement:
+    the user's connection, with the wrapper's own queries run as relations, so
+    the result the user may still be reading — rows and description — stays
+    where it is. Outside that window (a `ViewCatalog` keeps the object it was
+    built with) it is the connection itself."""
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    def execute(self, query, parameters=None, *a, **kw):
+        raw = self._owner.__dict__["_raw_conn"]
+        if getattr(_QUIET, "conn", None) is not self._owner or a or kw:
+            return raw.execute(query, parameters, *a, **kw) if parameters is not None else raw.execute(query, *a, **kw)
+        try:
+            rel = raw.sql(query, params=parameters) if parameters is not None else raw.sql(query)
+            if rel is None:                       # not a query: it ran when it was handed over
+                return _QuietResult([], None)
+            return _QuietResult(rel.fetchall(), rel.description)
+        except duckdb.Error as e:
+            if type(e).__name__ == "ResourceInUseException":
+                raise _ResultPending(str(e)) from None
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._owner.__dict__["_raw_conn"], name)
 
 
 def _identifier_case(value: Any) -> str:
@@ -688,6 +813,31 @@ class Connection:
                  idle_ms: float = 20.0, log=None, memory_budget=None, read_only: bool = False,
                  _parent: Optional["Connection"] = None):
         self._raw = raw
+        self._raw_quiet = _QuietConn(self)
+        # §3.3: what the wrapper knows of the user's result and of what observes
+        # the connection. `_r_fresh`: the last statement left a result DuckDB may
+        # be streaming and nothing has been read from it yet; `_r_streams`: the
+        # statement being routed would leave one; `_hold`: why the statement being
+        # routed may not run anything of the wrapper's on this connection ('' when
+        # it may); `_profiling` / `_logging` (root): turned on through the wrapper.
+        self._r_fresh = False
+        self._r_streams = True
+        self._hold = ""
+        self._profiling = False
+        self._logging = False
+        # bookkeeping a statement made necessary, done at the start of the next
+        # statement that needs it rather than after this one (§3.3): the settings
+        # in force, the files watched for foreign writes (root), the plans to
+        # DEALLOCATE (the next PREPARE does)
+        self._settings_dirty = False
+        self._files_dirty = False
+        self._owed_deallocs: List[str] = []
+        # (root) moved whenever any member learns something a write would have to
+        # drop: a decision, a catalog read (`_learn`); `_learned_at` is its value
+        # when this family last dropped everything (§3.3: a DML loop pays nothing
+        # for an invalidation that would find nothing to drop)
+        self._learn_seq = 0
+        self._learned_at = -1
         self._transparent = transparent
         self._residency_mode = residency
         self._floor_rows = floor_rows
@@ -811,6 +961,47 @@ class Connection:
                 if hasattr(_parent, name):
                     setattr(self, name, getattr(_parent, name))
 
+    @property
+    def _raw(self):
+        """The user's DuckDB connection — through `_QuietConn` while this
+        connection's `sql()` routes a statement on this thread (§3.3)."""
+        if getattr(_QUIET, "conn", None) is self:
+            return self.__dict__["_raw_quiet"]
+        return self.__dict__["_raw_conn"]
+
+    @_raw.setter
+    def _raw(self, value) -> None:
+        self.__dict__["_raw_conn"] = value
+
+    def _side(self, sql: str, params=None) -> List[tuple]:
+        """One query of the wrapper's on a cursor of its own: for what reads or
+        changes only the extension's registry, which is the process's, so it
+        needs nothing of the user's session and must leave the user's result,
+        profiling and transaction alone (§3.3)."""
+        cur = self.__dict__["_raw_conn"].cursor()
+        try:
+            return (cur.execute(sql, params) if params is not None else cur.execute(sql)).fetchall()
+        finally:
+            cur.close()
+
+    def _device_invalidate(self, prefix: str = "gpudb:v1") -> None:
+        """`gpu_invalidate(prefix)` on a side cursor, before the statement that
+        makes it necessary runs (§5.4: a relation `sql()` built earlier reads the
+        set by name, and only the extension dropping it stops it answering). For
+        the whole prefix it is skipped when nothing can be resident in the
+        process (`_DEVICE`), which is what keeps a DML loop at native's cost."""
+        whole = prefix == "gpudb:v1"
+        seen = _DEVICE[0]
+        if whole and seen == _DEVICE[1]:
+            return
+        try:
+            self._side("SELECT gpu_invalidate(?)", [prefix])
+        except Exception:
+            _interrupt.raise_if_interrupt()
+            return
+        if whole:
+            _DEVICE[1] = seen
+
     # ---- settings ----
     @property
     def transparent(self) -> bool:
@@ -857,8 +1048,9 @@ class Connection:
         exactly what the budget does not account for."""
         out = self._manager.memory()
         try:
-            out["bytes"] = self._manager.physical_bytes(
-                lambda q: self._raw.execute(q).fetchall())
+            # read on a side cursor: this is the extension's registry, and the
+            # user's connection may hold a result still being read (§3.3)
+            out["bytes"] = self._manager.physical_bytes(lambda q: self._side(q))
         except Exception:
             _interrupt.raise_if_interrupt()
             out["bytes"] = None
@@ -870,7 +1062,7 @@ class Connection:
         where no backend installed a reporter (src/include/backend_notes.hpp).
         An absent answer is an answer: it is not 0."""
         try:
-            info = _one(self._raw.execute("SELECT gpu_build_info()"))[0] or ""
+            info = (self._side("SELECT gpu_build_info()") or [("",)])[0][0] or ""
         except Exception:
             _interrupt.raise_if_interrupt()
             return None
@@ -984,7 +1176,8 @@ class Connection:
 
     def _ensure_settings(self) -> None:
         root = self._root()
-        if self._settings is None and self._parent is not None and self._parent._settings is not None:
+        if self._settings is None and self._parent is not None and self._parent._settings is not None \
+                and not self._settings_dirty:
             # a new cursor starts from its parent's values as a HINT: nothing is
             # decided on them unchecked (`_decide_now` reads what each decision
             # depends on, `_check_settings` before every statement on the device)
@@ -992,10 +1185,15 @@ class Connection:
             self._settings_key = self._parent._settings_key
             self._settings_seen = root._settings_gen
             return
-        if self._settings is None or self._settings_seen != root._settings_gen:
+        # `_settings_dirty`: a SET (or a write through a relation) ran on this
+        # connection since the last read. It is read here, at the start of the
+        # statement that needs it, never after the statement that made it
+        # necessary (§3.3); the mark stays if the read is interrupted.
+        if self._settings is None or self._settings_seen != root._settings_gen or self._settings_dirty:
             self._settings_seen = self._root()._settings_gen
             if self._refresh_settings():
                 self._prune_decisions()
+            self._settings_dirty = False
 
     def _root(self) -> "Connection":
         c = self
@@ -1072,9 +1270,23 @@ class Connection:
             # what an unqualified name binds to on this connection: a relation built
             # here earlier re-binds when read (measured: a native relation follows a
             # USE or a search_path to another database's table of the same name), so
-            # if the values MOVE (read when it has run, `_after`) the sets go and its
-            # guard trips rather than answer from the old table
-            self._names_after = True
+            # if the scope MOVES the sets go and its guard trips rather than answer
+            # from the old table. Judged from the statement's text against the
+            # values last read, before it runs (nothing runs after it, §3.3); a text
+            # this reading does not follow counts as a move.
+            now = {}
+            if not self._hold:
+                # before the statement runs; never beside a result the user may
+                # still be reading (`_hold`, §3.3): then the scope counts as moved
+                try:
+                    now = self._read(("search_path", "database"))
+                except _ResultPending:
+                    now = {}
+                except Exception:
+                    _interrupt.raise_if_interrupt()
+                    now = {}
+            if not now or _scope_after(text, now) != _name_scope(now):
+                self._drop_sets_named({"*"})
         self._refresh_after = True
         self._bump_after = self._bump_after or self._family_visible(text)
 
@@ -1104,7 +1316,7 @@ class Connection:
         self._expr_types.clear()
         self._expr_feats.clear()
         self._drop_plans()
-        (self._parent or self)._ties_ok.clear()
+        (self._root())._ties_ok.clear()
 
     def _env_token(self, names=_LANE_SETTINGS) -> str:
         """A digest of the lane settings in force (§5.11): part of the name of
@@ -1436,6 +1648,10 @@ class Connection:
         try:
             _as_caller(self._raw.executemany, query, parameters)
         finally:
+            # what it leaves to read is its last statement's result (§3.3): a count
+            # for the DML executemany is for, which DuckDB materialises
+            stmts = self._split_of(query) if isinstance(query, str) else None
+            self._r_fresh = not stmts or stmts[-1].type not in _MATERIALISED_TYPES
             self._manager.statement_end()
         return self
 
@@ -1499,12 +1715,10 @@ class Connection:
         else:
             self._drop_local_caches()                # another member caught up; this one's decisions go too
         self._function_stability = None              # `create_function` / `load_extension` move the count too
-        try:
-            self._refresh_settings()
-        except Exception as e:
-            _interrupt.raise_if_interrupt()
-            if _is_interrupt(e):
-                raise
+        # read by the next statement that needs them, not by every statement
+        # that sees the count move (§3.3)
+        self._settings_dirty = True
+        self.__dict__.get("_route_failures", {}).clear()
 
     def _note_timing(self, ms: float, query=None, parameters=None) -> None:
         """Rule 1, measured: the thresholds PREDICT the win; the process is the
@@ -1708,7 +1922,7 @@ class Connection:
         until three templates have been measured, and clamped either side, so
         that one 40x template cannot make every unmeasured candidate look
         golden and one barely-winning one cannot make them all look worthless."""
-        root = self._parent or self
+        root = self._root()
         got = sorted(root._speedups)
         s = got[len(got) // 2] if len(got) >= 3 else 2.0
         return min(20.0, max(1.2, s))
@@ -1750,7 +1964,7 @@ class Connection:
                 # over it until a statement has actually been answered from it.
                 saved, measured = 0.0, False
             elif native is not None and native > 0.0 and ms > 0.0:
-                root = self._parent or self
+                root = self._root()
                 root._speedups.append(native / ms)
                 del root._speedups[:-16]
                 saved, measured = max(0.0, native - ms), True
@@ -1779,6 +1993,10 @@ class Connection:
 
     def execute(self, query, parameters=None):
         self._lazy = False
+        # §3.3: what the wrapper runs before the statement is replaced by the
+        # statement's own result, so it may run there — unless profiling or query
+        # logging would record it
+        self._hold = "observed" if (self._profiling or self._root()._logging) else ""
         sql = self._route(query, parameters)
         self._manager.statement_begin()
         try:
@@ -1823,6 +2041,11 @@ class Connection:
                     _as_caller(self._raw.execute, query, parameters)
                 else:
                     raise
+        except BaseException:
+            self._r_fresh = False        # the result is gone, or (a parse error on 2.0) DuckDB keeps it and says so
+            raise
+        else:
+            self._r_fresh = self._r_streams
         finally:
             self._manager.statement_end()
             self._after()
@@ -1905,7 +2128,7 @@ class Connection:
         sql = self._last.sql or ""
         if _rewrite.TIES_MARKER not in sql:
             return
-        root = self._parent or self
+        root = self._root()
         self._ties_device_ms = 0.0
         if sql in root._ties_ok:
             return
@@ -2035,7 +2258,7 @@ class Connection:
         self._last.reason = "error"
         self._last.fallback = True
         self._drop_plans()
-        (self._parent or self)._ties_ok.clear()   # §4.24: whatever the sets are now, nothing was verified against them
+        (self._root())._ties_ok.clear()   # §4.24: whatever the sets are now, nothing was verified against them
         self._last.error = str(e)[:512]
         # the decision was taken before the statement ran, so its sentence is
         # re-read now that the statement's own answer is known
@@ -2145,7 +2368,24 @@ class Connection:
         # rewrite may not touch, exactly as in execute().
         parameters = kw.get("params")
         self._lazy = True
-        sql = self._route(query, parameters)
+        # §3.3: native `sql()` leaves the connection's result alone, so routing
+        # does too: the wrapper's queries run as relations (`_QuietConn`), and a
+        # result DuckDB may still be streaming sends the statement to DuckDB
+        # untouched — up front when nothing was read from it yet (1.5 would drop
+        # it), or when the first of those queries meets it (2.0 refuses)
+        self._hold = ("pending" if self._r_fresh else
+                      "observed" if (self._profiling or self._root()._logging) else "")
+        prev, _QUIET.conn = getattr(_QUIET, "conn", None), self
+        try:
+            sql = self._route(query, parameters)
+        except _ResultPending:
+            self._hold = "pending"
+            self._last = LastRewrite(statement=query if isinstance(query, str) else "")
+            self._timing_decision = self._detail_decision = None
+            self._last_tags = []
+            sql = self._held(query)
+        finally:
+            _QUIET.conn = prev
         self._manager.statement_begin()
         try:
             try:
@@ -2190,22 +2430,21 @@ class Connection:
     from_query = sql
 
     def _after(self) -> None:
+        """What the statement that just ran makes necessary. Nothing here runs
+        on the user's connection: the result the user reads is the statement's
+        own (§3.3). The settings and the watched files are MARKED, and read at
+        the start of the next statement that needs them (`_ensure_settings`,
+        `_rewrite_text`); a statement that never reaches a decision pays
+        nothing for them."""
         if self._refresh_after:
             self._refresh_after = False
-            try:
-                self._stmt_vals = {}             # what this statement read is from before it ran
-                before = _name_scope(self._settings)
-                names_moved = self.__dict__.pop("_names_after", False)
-                if self._refresh_settings():
-                    if names_moved and before != _name_scope(self._settings):
-                        self._drop_sets_named({"*"})
-                    # what was decided under values no longer in force goes (§5.11)
-                    self._prune_decisions()
-                # an ATTACH / DETACH by any member: the family's watch list (§5.9)
-                self._rewatch()
-            except Exception:
-                _interrupt.raise_if_interrupt()
-                pass
+            self._stmt_vals = {}                 # what this statement read is from before it ran
+            # what was decided under values no longer in force goes when they are
+            # read (§5.11); a failed routing recorded under the old ones goes now
+            self._settings_dirty = True
+            self.__dict__.get("_route_failures", {}).clear()
+            # an ATTACH / DETACH by ANY member (a cursor too): the family's watch list (§5.9)
+            self._root()._files_dirty = True
             # §5.11: a SET another connection can see (a database-wide setting,
             # anything GLOBAL) moves the family's generation: each sibling re-reads
             # when its next statement reaches a decision, and drops only what the
@@ -2220,7 +2459,7 @@ class Connection:
             self._bump_catalog()
         if self._resnap_after:
             self._resnap_after = False
-            root = self._parent or self
+            root = self._root()
             root._write_snapshot = root._snapshot_files()
 
     # ---- foreign writes (§5.9): the database file and its WAL change on every committed write ----
@@ -2293,30 +2532,17 @@ class Connection:
         return ident, why
 
     def _rewatch(self) -> None:
-        """The files to watch now (an ATTACH by any member, or by a connection the
-        family does not see); a file watched before keeps its snapshot, so a write
-        to it not yet looked at is still seen."""
-        root = self._root()
-        old = dict(zip(root._watch_files, root._write_snapshot or ()))
-        root._watch_files = root._watched_files()
-        snap = []
-        for f in root._watch_files:
-            if f in old:
-                snap.append(old[f])
-                continue
-            try:
-                st = os.stat(f)
-                snap.append((st.st_size, st.st_mtime_ns))
-            except OSError:
-                snap.append(None)
-        root._write_snapshot = tuple(snap)
+        """The watch list read again now (a table of an attached database not on
+        it is about to be decided on): `_refresh_watched`, forced."""
+        self._root()._files_dirty = True
+        self._refresh_watched()
 
     def _foreign_write_seen(self) -> bool:
         """Did any watched file change since the last snapshot? 2-3 us per
         statement. A change means some connection committed a write (an
         in-place UPDATE keeps the row count and passes gpu_assert_rows: this is
         the check that catches it); the sets are dropped and rebuilt."""
-        root = self._parent or self                # cursors share the family's snapshot
+        root = self._root()                # cursors share the family's snapshot
         if not root._watch_files:
             return False
         now = root._snapshot_files()
@@ -2325,14 +2551,41 @@ class Connection:
         root._write_snapshot = now
         return True
 
+    def _refresh_watched(self) -> None:
+        """The list of watched files, read again where a statement (ATTACH, a
+        SET, LOAD ...) marked it (`_after`), at the start of the next statement
+        that looks for a foreign write rather than after the one that marked it
+        (§3.3). A file already watched keeps the snapshot it had, so a write
+        that landed in between is still seen; a file new to the list is
+        snapshotted now — nothing of its database can be resident yet, since
+        only a decision taken after this point uploads anything."""
+        root = self._root()
+        if not root._files_dirty:
+            return
+        files = self._watched_files()          # duckdb_databases() is the instance's: any member reads it
+        known = dict(zip(root._watch_files, root._write_snapshot))
+        root._watch_files = files
+        now = root._snapshot_files()
+        root._write_snapshot = tuple(known.get(f, s) for f, s in zip(files, now))
+        root._files_dirty = False
+
     def __getattr__(self, name):
-        return getattr(self._raw, name)
+        attr = getattr(self._raw, name)
+        if name in _RESULT_READS:
+            # §3.3: a read of the connection's result; after it, the result is not
+            # one nothing was fetched from (`_r_fresh`)
+            def read(*a, **kw):
+                out = attr(*a, **kw)
+                self._r_fresh = False
+                return out
+            return read
+        return attr
 
     # ---- the statement path ----
     def _on_stale(self, sql: str) -> None:
         self._last.fallback = True
         self._drop_plans()
-        (self._parent or self)._ties_ok.clear()   # §4.24: the set is being rebuilt from data that moved
+        (self._root())._ties_ok.clear()   # §4.24: the set is being rebuilt from data that moved
         self._last.detail = ("the data moved under the resident set, so DuckDB answered "
                              "the original and the set is being rebuilt")
         tags = [t for t in (getattr(self, "_last_tags", None) or [self._last.tag]) if t]
@@ -2344,12 +2597,9 @@ class Connection:
             suspect += st.deps if st is not None else []
         # stage B: the table's STORE holds the stale columns — drop it (and every view on it)
         # in the extension, or the next upload would find its lanes "already there"
+        _DEVICE[0] += 1                           # the sets are put back in the queue below
         for prefix in {":".join(t.split(":")[:6]) for t in suspect if t.startswith("gpudb:v1:")}:
-            try:
-                self._raw.execute("SELECT gpu_invalidate(?)", [prefix]).fetchall()
-            except Exception:
-                _interrupt.raise_if_interrupt()
-                pass
+            self._device_invalidate(prefix)       # a side cursor: the user's result is not touched (§3.3)
             # ... and the store took every view on it, not only this statement's:
             # the manager's sets over that table went with their columns (§5.5)
             self._manager.invalidate(prefix=prefix)
@@ -2403,14 +2653,10 @@ class Connection:
         for p in prefixes:
             if p is None:
                 self._manager.invalidate(None)
-                q = "gpudb:v1"
+                self._device_invalidate("gpudb:v1")
             else:
                 self._manager.invalidate(prefix=p)
-                q = p
-            try:
-                self._raw.execute("SELECT gpu_invalidate(?)", [q]).fetchall()
-            except Exception:
-                _interrupt.raise_if_interrupt()
+                self._device_invalidate(p)
 
     def _invalidate_all(self, why: str) -> None:
         # §4.4: a packed decision's set is named after its bounds; the decisions go
@@ -2431,17 +2677,13 @@ class Connection:
         self.__dict__.get("_route_failures", {}).clear()
         root = self._root()
         root._write_seq = getattr(root, "_write_seq", 0) + 1     # decisions that read zone-map bounds re-take
-        (self._parent or self)._ties_ok.clear()   # §4.24: the data may tie now where it did not
+        (self._root())._ties_ok.clear()   # §4.24: the data may tie now where it did not
         # the estimate's lane widths are read from the table's statistics, and
         # a write can widen a column's range — a stale range under-estimates a
         # set, which is the one direction an admission bound may not be wrong in
-        getattr(self._parent or self, "_range_cache", {}).clear()
+        getattr(self._root(), "_range_cache", {}).clear()
         self._drop_local_caches()
-        try:
-            self._raw.execute("SELECT gpu_invalidate('gpudb:v1')").fetchall()
-        except Exception:
-            _interrupt.raise_if_interrupt()
-            pass
+        self._device_invalidate()                 # a side cursor, and only when something can be resident (§3.3)
         self._release_sets(packed)
 
     def _drop_local_caches(self) -> None:
@@ -2460,7 +2702,7 @@ class Connection:
         self._big_tables = None
         self._view_catalog = None
         self._flat_views.clear()
-        (self._parent or self)._ties_ok.clear()   # §4.24: verdicts on rendered texts that are re-rendered
+        (self._root())._ties_ok.clear()   # §4.24: verdicts on rendered texts that are re-rendered
         # §5.11: what a function name means here (a TEMP macro, a registered
         # function) is read again before the next lane is judged
         self._function_stability = None
@@ -2491,17 +2733,22 @@ class Connection:
         """Tables whose estimated size is at or above the floor: only a
         statement naming one of them is ever split, parsed or cached, so a
         statement over a small table costs the wrapper two regex matches."""
+        self._learn()
         try:
             rows = self._raw.execute(
                 "SELECT table_name FROM duckdb_tables() WHERE NOT internal AND NOT temporary "
                 "AND estimated_size >= ?", [self._floor_rows]).fetchall()
-            self._big_tables = {r[0] for r in rows}
+            # built whole before it is kept: an interrupt (or a result still being
+            # read, §3.3) between the two reads must not leave the tables without
+            # the views that stand for them
+            big = {r[0] for r in rows}
             # a view whose definition names a big table stands for it (§4.20)
-            vc = self._view_catalog = _views.ViewCatalog(self._raw)
+            vc = _views.ViewCatalog(self._raw)
             for vname, (body, _cols) in vc.views.items():
                 if any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", body, re.I)
-                       for t in list(self._big_tables)):
-                    self._big_tables.add(vname)
+                       for t in list(big)):
+                    big.add(vname)
+            self._big_tables, self._view_catalog = big, vc
         except Exception:
             _interrupt.raise_if_interrupt()
             self._big_tables = set()
@@ -2510,6 +2757,7 @@ class Connection:
     def _names_view(self, sql: str) -> bool:
         vc = getattr(self, "_view_catalog", None)
         if vc is None:
+            self._learn()
             vc = self._view_catalog = _views.ViewCatalog(self._raw)
         return any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(v) + r"(?![A-Za-z0-9_])", sql, re.I) for v in vc.views)
 
@@ -2570,6 +2818,7 @@ class Connection:
             # natively like any other error from a rewritten statement.
             self._plan_seq += 1
             name = "gpudb_plan_%d" % self._plan_seq
+            self._settle_deallocs()
             try:
                 self._raw.execute("PREPARE " + name + " AS " + sql)
             except duckdb.Error as e:
@@ -2583,6 +2832,16 @@ class Connection:
             return "EXECUTE " + name
 
     def _deallocate(self, names) -> None:
+        """A plan is the user's connection's, so it can only be dropped there —
+        and a DEALLOCATE there replaces the result the user is reading. The names
+        are kept and dropped by the next PREPARE (`_planned`), which runs on that
+        connection just before a statement of the user's anyway (§3.3). A name is
+        never reused, so a plan waiting to be dropped is never EXECUTEd."""
+        if names:
+            self._owed_deallocs.extend(names)
+
+    def _settle_deallocs(self) -> None:
+        names = self._owed_deallocs
         if not names:
             return
         try:
@@ -2590,6 +2849,7 @@ class Connection:
         except duckdb.Error:
             _interrupt.raise_if_interrupt()
             pass
+        del names[:]
 
     def _drop_plans(self) -> None:
         """Every cached plan goes: the statements it was built on are being
@@ -2606,6 +2866,9 @@ class Connection:
         `last_rewrite()` describing the decision — including its `detail`,
         which the body fills in where it knows better and `_detail()`
         composes from the decision otherwise."""
+        self._r_streams = True                  # until the statement's type says otherwise
+        if isinstance(query, str) and _GPU_NAME_RE.search(query):
+            _DEVICE[0] += 1                     # a gpu_ call by hand may upload a set (§5.4)
         fkey = (query, self._settings_key) if isinstance(query, str) else None
         failures = self.__dict__.setdefault("_route_failures", {})
         if fkey is not None and fkey in failures:
@@ -2696,6 +2959,8 @@ class Connection:
         "error": "the rewrite raised while deciding",
         "ties": "the top rows are not ordered uniquely, so the order is DuckDB's to choose",
         "settings": "preserve_identifier_case changes the output names in a way the rewritten statement cannot follow",
+        "pending": "a result on this connection may still be read, so DuckDB answers the statement untouched",
+        "observed": "profiling or query logging is on, so DuckDB answers the statement untouched",
     }
 
     def _detail(self) -> str:
@@ -2764,6 +3029,8 @@ class Connection:
         if not isinstance(query, str):
             self._last.reason = "shape"
             return query
+        if _OBSERVER_RE.search(query):
+            self._note_observers(query)
         # Fast path (rule 1 for statements that can never be rewritten): a
         # single SELECT-looking statement that does not name a table above
         # the floor, or has no GROUP BY, is passed through untouched — no
@@ -2771,6 +3038,20 @@ class Connection:
         # VALUES and carries no ';' cannot be DML (a CTE prefix can, so WITH
         # takes the full path), so nothing is invalidated either.
         if ";" not in query and _SELECT_START_RE.match(query):
+            if self._big_tables is None or self.__dict__.get("_view_catalog") is None:
+                # the catalog is read below, on the user's connection (§3.3): not
+                # for a statement that may run nothing there; not inside a
+                # transaction, where nothing is rewritten and a read that failed
+                # would abort the user's transaction; and only once the text is
+                # known to parse — a statement DuckDB cannot parse leaves the
+                # user's result where it is (2.0)
+                if self._hold:
+                    return self._held(query)
+                if self._tx_open:
+                    return self._declined(query, "transaction")
+                if self._split_of(query) is None:
+                    self._last.reason = "error"
+                    return query
             big = self._names_big_table(query)
             # a view stands for its definition: the aggregate may be inside it (§4.20)
             sg = getattr(self, "_global", False)
@@ -2785,19 +3066,18 @@ class Connection:
         # text alone — so the same text is split once (§5.2 is unchanged: every
         # statement is still classified, and a non-SELECT still invalidates
         # before it runs)
-        stmts = self._split_cache.get(query, False)
-        if stmts is False:
-            stmts = _classify.split(self._raw, query)
-            if len(self._split_cache) > 256:
-                self._split_cache.clear()
-            self._split_cache[query] = stmts
+        stmts = self._split_of(query)
         if stmts is None:
             self._last.reason = "error"
             return query
+        # §3.3: what the statement leaves for the user to read. DuckDB answers a
+        # string with its last statement's result.
+        self._r_streams = not stmts or stmts[-1].type not in _MATERIALISED_TYPES
         # a plain EXPLAIN runs nothing; an EXPLAIN ANALYZE runs what it explains
         non_select = [s for s in stmts if not (_classify.is_select(s) or
                                                (_classify.is_explain(s) and not _classify.strip_explain(s.query)[0]
                                                 .upper().rstrip().endswith("ANALYZE")))]
+        tx_before = self._tx_open
         for s in non_select:
             if _classify.is_transaction(s):
                 self._tx_open = _classify.transaction_opens(s)
@@ -2830,10 +3110,32 @@ class Connection:
                 self._invalidate_names(s.type, objs)
             else:
                 # a BEGIN changes no name's meaning (its COMMIT / ROLLBACK does)
-                self._invalidate_all("BEGIN" if _classify.is_transaction(s) and self._tx_open else s.type)
+                why = "BEGIN" if _classify.is_transaction(s) and self._tx_open else s.type
+                root = self._root()
+                if why in self._CATALOG_NEUTRAL and root._learned_at == root._learn_seq and _DEVICE[0] == _DEVICE[1]:
+                    # §3.3: no member of the family has decided or read anything since it
+                    # last dropped everything, and nothing can be resident: there is
+                    # nothing to drop. What the write still changes is this
+                    # connection's view of which tables are above the floor, the file
+                    # snapshot (its own write is not a foreign one) and the sequence
+                    # decisions on zone-map bounds are checked against.
+                    self._big_tables = None
+                    self._resnap_after = True
+                    root._write_seq = getattr(root, "_write_seq", 0) + 1
+                    self.__dict__.get("_route_failures", {}).clear()
+                else:
+                    seq = root._learn_seq
+                    self._invalidate_all(why)
+                    if why in self._CATALOG_NEUTRAL:
+                        root._learned_at = seq
             if s.type in ("SET", "VARIABLE_SET", "ATTACH", "DETACH", "PRAGMA", "LOAD"):
                 self._refresh_after = True      # settings change when it has RUN
                 self._bump_after = self._bump_after or self._family_visible(s.query)
+        if self._owed_deallocs and not (self._lazy or self._hold or self._tx_open or tx_before):
+            # the text parses, and execute() is about to replace the user's result
+            # with its own: the plans owed a DEALLOCATE go first (§3.3) — never
+            # inside a transaction, where one that failed would abort it
+            self._settle_deallocs()
         if not self._transparent:
             self._last.reason = "off"
             return query
@@ -2853,12 +3155,70 @@ class Connection:
         elif not _classify.is_select(stmt):
             self._last.reason = "shape"
             return query
+        if self._hold:
+            return self._held(query)
         rewritten = self._rewrite_select(inner)
         if rewritten is None:
             return query
         return prefix + rewritten
 
+    def _split_of(self, query: str):
+        """DuckDB's split of `query` (§5.2), once per text. `extract_statements`
+        parses and runs nothing, so the user's result stays where it is
+        (measured on 1.5.6, 2.0.0, 2.0.1)."""
+        stmts = self._split_cache.get(query, False)
+        if stmts is False:
+            stmts = _classify.split(self.__dict__["_raw_conn"], query)
+            if len(self._split_cache) > 256:
+                self._split_cache.clear()
+            self._split_cache[query] = stmts
+        return stmts
+
+    # why a statement may not run anything of the wrapper's on the user's connection
+    _HOLD_TEXT = {
+        "pending": ("a result of an earlier statement on this connection may still be read, and anything the "
+                    "wrapper ran first would discard it, so DuckDB answers the statement untouched"),
+        "observed": ("profiling or query logging is on for this connection, and the wrapper's own queries would "
+                     "appear in it, so DuckDB answers the statement untouched"),
+    }
+
+    def _held(self, query: str) -> str:
+        self._last.reason = self._hold
+        self._last.detail = self._HOLD_TEXT.get(self._hold, "")
+        return query
+
+    def _declined(self, query: str, reason: str) -> str:
+        self._last.reason = reason
+        return query
+
+    def _note_observers(self, text: str) -> None:
+        """§3.3: a statement that turns profiling (this connection's) or query
+        logging (the database's) on or off, in the order the text gives them.
+        Profiling and logging record what ran; while either is on, a statement
+        is handed to DuckDB untouched (`_hold` 'observed')."""
+        root = self._root()
+        for m in _OBSERVER_RE.finditer(text):
+            name = (m.group("name") or "").lower()
+            fn = (m.group("fn") or "").lower()
+            verb = (m.group("verb") or "").upper()
+            value = (m.group("value") or "").lower()
+            off_value = re.search(r"'?(false|0|off|default)$", value.strip()) is not None
+            if name.startswith("disable_profil") or (name.startswith("enable_profil") and (verb == "RESET" or
+                                                                                         value.strip().endswith("default"))):
+                self._profiling = False
+            elif name.startswith("enable_profil"):
+                self._profiling = True
+            elif fn == "disable_logging" or (name == "enable_logging" and (verb == "RESET" or off_value)):
+                root._logging = False
+            elif fn == "enable_logging" or name == "enable_logging":
+                root._logging = True
+
+    def _learn(self) -> None:
+        """Something a write would have to drop is about to be learnt (§3.3)."""
+        self._root()._learn_seq += 1
+
     def _rewrite_select(self, sql: str) -> Optional[str]:
+        self._learn()
         if self._tx_open:
             self._last.reason = "transaction"
             return None
@@ -3457,6 +3817,10 @@ class Connection:
         self._last.form = d.form
         self._last.tag = d.tag
         self._last_decision = d
+        # §5.4: from here a set can be noted, uploaded or found ready, so a write
+        # from now on has something to drop on the device (`_device_invalidate`)
+        _DEVICE[0] += 1
+        self._refresh_watched()
         if self._foreign_write_seen():
             # some connection committed a write since the last look: every set may be stale
             # (an in-place UPDATE keeps the row count, so the guard would not know). Looked at
@@ -3735,7 +4099,7 @@ class Connection:
             if st is None or st.state in ("ready", "uploading"):
                 continue
             try:
-                self._raw.execute("SELECT gpu_drop_resident(?)", [t]).fetchall()
+                self._side("SELECT gpu_drop_resident(?)", [t])    # the extension's registry: a side cursor (§3.3)
             except duckdb.Error:
                 _interrupt.raise_if_interrupt()
                 pass                     # nothing of it left on the device
@@ -3817,7 +4181,7 @@ class Connection:
         (None, None). Cached per (table, column) for the connection: the
         answer only moves when the table does, and every write through the
         wrapper drops the sets that depend on it."""
-        root = self._parent or self
+        root = self._root()
         cache = getattr(root, "_range_cache", None)
         if cache is None:
             cache = root._range_cache = {}
@@ -5469,6 +5833,13 @@ def connect(database: str = ":memory:", read_only: bool = False, config: Optiona
                      floor_rows=floor_rows, idle_ms=idle_ms, log=log, memory_budget=memory_budget,
                      read_only=read_only)
     con._thresholds = thresholds
+    # §3.3: profiling or query logging asked for in the configuration observes
+    # every statement from the first one on
+    for k, v in cfg.items():
+        if str(k).lower() == "enable_profiling":
+            con._profiling = True
+        elif str(k).lower() == "enable_logging" and str(v).strip().lower() not in ("false", "0", "off", ""):
+            con._logging = True
     # §5.9: ':memory:' alone is private to this connection; ':memory:<name>' is
     # the process's shared instance of that name
     con._shared_memory = isinstance(database, str) and database.startswith(":memory:") and database != ":memory:"

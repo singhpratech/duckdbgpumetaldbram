@@ -359,7 +359,10 @@ class Shell:
             return None
         why = str(e).splitlines()[0]
         try:
-            self.interruptible(lambda: self.con.execute(sql))
+            # read to its end: a result left open on the connection is one DuckDB
+            # (2.0) will not run the relation below beside, and the wrapper's
+            # `sql()` would hand the statement to DuckDB untouched for it
+            self.interruptible(lambda: self.con.execute(sql).fetchall())
             self.interruptible(lambda: self.render(self.con.sql(sql), kind))
         except _Interrupted:
             self.fail(_INTERRUPTED)

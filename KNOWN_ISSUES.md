@@ -43,6 +43,47 @@ is not shipped. The options, and what each costs:
 | d. Never rewrite through `sql()` | every consumer | every `sql()` caller, the `gpudb` shell included, loses the device |
 | e. The extension's resident table functions answer a missing set by running the original statement themselves | every consumer | C++: the original text as an argument of the rewritten statement, and a nested query inside a table function's initialisation |
 
+**2. What the wrapper's own work can still show on a connection** (the
+transparent path, Python wrapper; docs/TRANSPARENT_DESIGN.md §3.3, "What runs
+on the user's connection"). Nothing runs on the user's connection after the
+user's statement, nothing before it can discard a result still being read, and
+while profiling or query logging is on that the wrapper has seen turned on,
+nothing of its own runs there at all. What remains, exactly:
+
+- **Profiling or logging turned on where the wrapper does not look** —
+  `con._raw.execute("PRAGMA enable_profiling")`, `CALL enable_logging()` from a
+  plain DuckDB connection to the same database, a logging setting in a
+  `duckdb.connect()` of the same file. The wrapper then routes as usual, and its
+  queries before a statement (the settings read, a template's first-sighting
+  DESCRIBE / serialize / statistics, `PREPARE`) are profiled and logged.
+- **Query logging is the database's, and side cursors are connections of it.**
+  While logging is on the wrapper routes nothing, but a write still drops on
+  the device what was resident before logging was turned on, through one
+  `gpu_invalidate` on a side cursor that `duckdb_logs` records; an upload the
+  residency worker had queued before logging was turned on is recorded too.
+- **While profiling or logging is on, nothing is rewritten** (`reason ==
+  "observed"`). It is the only way the profile and the log can be DuckDB's own;
+  the device answers again from the statement after `PRAGMA disable_profiling`
+  / `disable_logging()`.
+- **`sql()` after an `execute()` whose result nothing has been read from**
+  (a SELECT, a SHOW, a PRAGMA that returns rows, an EXPLAIN …) is handed to
+  DuckDB untouched (`reason == "pending"`): on 1.5 the wrapper's queries would
+  drop that result, on 2.0 DuckDB refuses to run them beside it. Reading the
+  result (`fetchone()` is enough on 1.5; on 2.0 to its end) brings the device
+  back; a count from DML or DDL does not hold anything back.
+- **Plans the wrapper prepared stay listed in `duckdb_prepared_statements()`
+  until its next `PREPARE`** or the next parsed `execute()` outside a
+  transaction: dropping them is a `DEALLOCATE` on the user's connection, which
+  would replace the user's result.
+- **A set uploaded by hand under a managed name from a connection the wrapper
+  does not see** (`con._raw`, a plain DuckDB connection) is not known to make
+  anything resident, so a write through the wrapper does not drop it on the
+  device unless something the wrapper made is resident too. Before, every write
+  dropped every `gpudb:v1` set in the process.
+- **A write still costs 8–14 µs over native** with nothing resident (2.0.1,
+  load 4–5; it was ~100 µs): the classification, the statement bracket the
+  residency worker reads, and the caller-frame call, all in Python.
+
 ---
 
 ## Documented intentional divergences from SQL spec
