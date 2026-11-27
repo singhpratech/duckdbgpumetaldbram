@@ -252,9 +252,10 @@ REASONS = ("shape", "not_resident", "threshold", "backend", "double", "nulls", "
 #                          name is; connection-local, but `con._raw` moves them
 #   an ORDER BY or a LIMIT default_order, default_null_order
 #   a VARCHAR key, predicate or output       default_collation
-#   a '/' or an avg        integer_division (on 2.0 the parser turns `/` into
-#                          `//`), ieee_floating_point_ops and
-#                          error_on_division_by_zero (what x / 0 is, or raises)
+#   a '/' (or an avg the   integer_division (on 2.0 the parser turns `/` into
+#   wrapper finalises in   `//`), ieee_floating_point_ops and
+#   SQL with one)          error_on_division_by_zero (what x / 0 is, or raises);
+#                          avg itself follows none of them (measured)
 #   every decision         preserve_identifier_case ('uppercase' renames
 #                          even lower-case outputs: `sum(v)` -> `sum(V)`)
 #   a lane DuckDB computes _LANE_SETTINGS (below)
@@ -285,8 +286,24 @@ _LANE_SETTINGS = _ORDER_SETTINGS + ("default_collation",) + _DIVISION_SETTINGS +
     "regex_match_operator_semantics", "old_implicit_casting", "dialect_compatibility_mode",
     "legacy_disable_null_type", "scalar_subquery_error_on_multiple_rows", "order_by_non_integer_literal",
     "lambda_syntax", "max_expression_depth")
-# which lane settings a lane's value can follow, by what its bound plan holds (`_lane_env`)
-_LANE_ALWAYS = ("old_implicit_casting", "dialect_compatibility_mode", "max_expression_depth")
+# which lane settings a lane's value can follow, by what its bound plan holds (`_lane_env`).
+# Only what can move the value is named, since every name is one more value the
+# statement reads before it runs (§5.11, 13–15 µs each on 2.0.1):
+#   old_implicit_casting      implicit casts to and from VARCHAR only (DuckDB's own
+#                             description), so a lane with no string-typed
+#                             expression anywhere in its bound plan cannot follow it
+#   ieee_floating_point_ops   NaN / inf against errors and NULLs, for any DOUBLE /
+#                             FLOAT value; integer_division and
+#                             error_on_division_by_zero only for `/`, `//`, `%`
+#                             (avg follows none of the three: measured on 1.5.6
+#                             and 2.0.1 over DOUBLE with inf / NaN, DECIMAL, BIGINT
+#                             and HUGEINT)
+#   scalar_subquery_error_on_multiple_rows   a scalar subquery that can return more
+#                             than one row: not EXISTS / IN, and not an ungrouped
+#                             aggregate, which returns exactly one (_subquery_feats)
+#   order_by_non_integer_literal             whether `ORDER BY <non-integer literal>`
+#                             binds: only where the lane's text holds an ORDER BY
+_LANE_ALWAYS = ("dialect_compatibility_mode", "max_expression_depth")
 # §4.6: the settings a WHERE literal's binding by DuckDB (_bind_literals) is read
 # under. Toggling every boolean and enumerated setting on 1.5.6, 2.0.0 and 2.0.1
 # changed neither the comparison type, nor the casts, nor a literal's cast value
@@ -296,10 +313,11 @@ _LANE_ALWAYS = ("old_implicit_casting", "dialect_compatibility_mode", "max_expre
 # DuckDB bound depends on them, and the binding caches are keyed on their values
 # as read on the connection, never on a parent's hint.
 _LITERAL_SETTINGS = ("old_implicit_casting", "dialect_compatibility_mode", "max_expression_depth")
-_LANE_BY_FEATURE = {"sort": _ORDER_SETTINGS, "string": ("default_collation",), "division": _DIVISION_SETTINGS,
+_LANE_BY_FEATURE = {"sort": _ORDER_SETTINGS, "string": ("default_collation", "old_implicit_casting"),
+                    "division": _DIVISION_SETTINGS, "float": ("ieee_floating_point_ops",),
                     "regex": ("regex_match_operator_semantics",), "null": ("legacy_disable_null_type",),
                     "lambda": ("lambda_syntax",)}
-_DIVISION_FUNCTIONS = frozenset(("/", "//", "%", "divide", "fdiv", "fmod", "mod", "avg"))
+_DIVISION_FUNCTIONS = frozenset(("/", "//", "%", "divide", "fdiv", "fmod", "mod"))
 _SETTINGS_READ = _LANE_SETTINGS + ("preserve_identifier_case", "search_path")
 _READ_SETTING_NAMES = frozenset(n.lower() for n in _SETTINGS_READ) | {"null_order", "schema"}
 # The SETs whose value another connection of the database can see: a plain SET
@@ -1089,10 +1107,15 @@ class Connection:
         for f in feats:
             names.update(_LANE_BY_FEATURE.get(f, ()))
         # a subquery (planned as a join, so its text says it) is a value or an
-        # error by scalar_subquery_error_on_multiple_rows; what it computes is in
-        # the plan walked above, so its features are already counted
+        # error by scalar_subquery_error_on_multiple_rows when it is a scalar one
+        # that can return two rows (_subquery_feats); what it computes is in the
+        # plan walked above, so its features are already counted
         if "subquery" in feats or re.search(r"\bselect\b", text, re.IGNORECASE):
-            names.update(("scalar_subquery_error_on_multiple_rows", "order_by_non_integer_literal"))
+            if "subqueries_judged" not in feats or "multi_row_subquery" in feats:
+                names.add("scalar_subquery_error_on_multiple_rows")
+        # whether `ORDER BY 'x'` binds: only a text with an ORDER BY can hold one
+        if re.search(r"\border\s+by\b", text, re.IGNORECASE):
+            names.add("order_by_non_integer_literal")
         return names
 
     @staticmethod
@@ -1148,7 +1171,11 @@ class Connection:
                 for o in (plan.outputs or []))
         if strings:
             names.add("default_collation")
-        if "/" in text or re.search(r"\bavg\s*\(", text, re.IGNORECASE):
+        # a '/' anywhere (the user's text or a rendering); an avg only where the
+        # wrapper finalises a DECIMAL avg in SQL with a '/' of its own (without
+        # gpu_avg_decimal) — avg itself follows none of them (_LANE_ALWAYS note)
+        if "/" in text or (re.search(r"\bavg\s*\(", text, re.IGNORECASE)
+                           and (plan is None or not getattr(plan, "native_avg_decimal", False))):
             names.update(_DIVISION_SETTINGS)
         # every answer's names can depend on preserve_identifier_case: 'uppercase'
         # (DuckDB 2.0) folds lower-case aliases and arguments too, so it is read
@@ -3893,7 +3920,7 @@ class Connection:
                 if self._string_type(x.get("return_type")):
                     feats.add("string")
                 if str((x.get("return_type") or {}).get("id") or "").upper() in ("DOUBLE", "FLOAT", "REAL"):
-                    feats.add("division")      # ieee_floating_point_ops: NaN / inf against errors and NULLs
+                    feats.add("float")         # ieee_floating_point_ops: NaN / inf against errors and NULLs
                 if cls == "BOUND_SUBQUERY":
                     feats.add("subquery")
                 elif cls == "BOUND_LAMBDA":
@@ -3942,7 +3969,80 @@ class Connection:
                 walk(v)
 
         walk(plan.get("plans"))
+        feats |= self._subquery_feats(stmt)
         return feats
+
+    _AGGREGATE_NAMES: Optional[frozenset] = None
+
+    def _subquery_feats(self, stmt: str) -> set:
+        """What the subqueries of `stmt` can do, read off DuckDB's parse:
+        'subqueries_judged' when the parse could be read, and
+        'multi_row_subquery' when a scalar subquery may return more than one
+        row — anything but an ungrouped aggregate query (no GROUP BY, no
+        grouping sets, a set operation or a table function in its select
+        list), which returns exactly one row (zero under a HAVING). EXISTS and
+        IN subqueries never raise for their row count. Without the mark every
+        subquery setting is read (_lane_names)."""
+        try:
+            tree = json.loads(self._serialize(stmt))
+        except Exception:
+            _interrupt.raise_if_interrupt()
+            return set()
+        if Connection._AGGREGATE_NAMES is None:
+            try:
+                Connection._AGGREGATE_NAMES = frozenset(
+                    str(r[0]).lower() for r in self._raw.execute(
+                        "SELECT function_name FROM duckdb_functions() GROUP BY function_name "
+                        "HAVING bool_and(function_type = 'aggregate')").fetchall())   # only ever an aggregate
+            except Exception:
+                _interrupt.raise_if_interrupt()
+                return set()
+        aggs = Connection._AGGREGATE_NAMES
+        multi = [False]
+
+        def has_agg(x) -> bool:
+            if isinstance(x, list):
+                return any(has_agg(v) for v in x)
+            if not isinstance(x, dict):
+                return False
+            if x.get("class") in ("WINDOW", "SUBQUERY"):
+                return False
+            if x.get("class") == "FUNCTION" and str(x.get("function_name") or "").lower() in aggs:
+                return True
+            return any(has_agg(v) for v in x.values())
+
+        def table_fn(x) -> bool:
+            if isinstance(x, list):
+                return any(table_fn(v) for v in x)
+            if not isinstance(x, dict):
+                return False
+            if x.get("class") == "SUBQUERY":
+                return False
+            if x.get("class") == "FUNCTION" and str(x.get("function_name") or "").lower() in (
+                    "unnest", "unlist", "generate_series", "range"):
+                return True
+            return any(table_fn(v) for v in x.values())
+
+        def one_row(node) -> bool:
+            return (isinstance(node, dict) and node.get("type") == "SELECT_NODE"
+                    and not node.get("group_expressions") and not node.get("group_sets")
+                    and has_agg(node.get("select_list")) and not table_fn(node.get("select_list")))
+
+        def walk(x) -> None:
+            if isinstance(x, list):
+                for v in x:
+                    walk(v)
+                return
+            if not isinstance(x, dict):
+                return
+            if x.get("class") == "SUBQUERY" and str(x.get("subquery_type") or "").upper() == "SCALAR":
+                if not one_row(((x.get("subquery") or {}).get("node"))):
+                    multi[0] = True
+            for v in x.values():
+                walk(v)
+
+        walk(tree)
+        return {"subqueries_judged"} | ({"multi_row_subquery"} if multi[0] else set())
 
     def _expr_to_sql(self, expr_json: str) -> str:
         if self._select_template is None:

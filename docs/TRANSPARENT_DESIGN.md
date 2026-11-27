@@ -2731,8 +2731,11 @@ settings, and each is made safe differently:
   GROUP BY k` under 8 while the rewritten statement answered it, measured; below
   DuckDB's default of 1000 every statement is left to DuckDB); the orders when the
   statement has an ORDER BY or a LIMIT; the collation when a key, predicate or
-  output is VARCHAR; the division settings when the statement has a `/` or an
-  `avg`; the lane settings its lanes can follow (below) when DuckDB computes a
+  output is VARCHAR; the division settings when the statement or its rendering
+  has a `/` (an `avg` only where the wrapper finalises a DECIMAL avg in SQL, with
+  a `/` of its own, instead of `gpu_avg_decimal`: avg itself follows none of the
+  three, measured on 1.5.6 and 2.0.1 over DOUBLE with inf / NaN, DECIMAL, BIGINT
+  and HUGEINT); the lane settings its lanes can follow (below) when DuckDB computes a
   lane the decision reads (`_lane_sensitive`: a computed lane in its own set or
   in a join's base set, a join result uploaded as one set, a subquery lane's
   sentinel — not a key join over plain base sets, which no setting reaches). A
@@ -2755,20 +2758,27 @@ settings, and each is made safe differently:
 - *A lane's settings are part of its identity.* The name of every lane DuckDB
   computes carries a digest of the lane settings its value can follow, read off
   the lane's bound plan, which `_check_bound` walks anyway (`_lane_env`):
-  `old_implicit_casting`, `dialect_compatibility_mode` and
-  `max_expression_depth` always; the two default orders where something in it
-  sorts (`list_sort`, the grade_up and reverse-sort forms, `list_aggregate` and
-  the list macros over it); the collation where any value in it is a string;
-  the three division settings where it divides, takes a remainder or computes in
-  floating point (IEEE semantics); the regex semantics where it matches one; the
-  NULL type where it holds a NULL literal; the lambda syntax where it holds a
-  lambda; and with a subquery (planned as a join, so found by its text) the
-  scalar-subquery and ORDER BY literal settings on top of what its plan holds.
-  `k % 7` follows 6 of the 14, `l_extendedprice * (1 - l_discount)` 3. The tag of
+  `dialect_compatibility_mode` and `max_expression_depth` always; the two
+  default orders where something in it sorts (`list_sort`, the grade_up and
+  reverse-sort forms, `list_aggregate` and the list macros over it); the
+  collation and `old_implicit_casting` (implicit casts to and from VARCHAR, and
+  nothing else) where any value in it is a string; the three division settings
+  where it divides or takes a remainder, and `ieee_floating_point_ops` alone
+  where it computes in floating point; the regex semantics where it matches one;
+  the NULL type where it holds a NULL literal; the lambda syntax where it holds a
+  lambda; `scalar_subquery_error_on_multiple_rows` where it holds a scalar
+  subquery that can return two rows — not an EXISTS or IN subquery, and not an
+  ungrouped aggregate query, which returns exactly one (read off DuckDB's parse,
+  `_subquery_feats`; a lane whose parse cannot be read gets the setting); and
+  `order_by_non_integer_literal` where its text holds an ORDER BY. Only what can
+  move the value is named, because every name is one more value the statement
+  reads before it runs (13–15 µs each on 2.0.1, about 6 on 1.5.6).
+  `k % 7` follows 5 of the 14, `l_extendedprice * (1 - l_discount)` 2. The tag of
   a join result uploaded as one set carries those its conditions and lanes
   follow, and the set records the values (`SetState.env`). A decision reads only
-  these before it runs: on TPC-H at SF1 a statement with lanes now reads 7–14
-  values where it read 17. Only a set
+  these before it runs: on TPC-H at SF1 a statement with lanes reads 8–10
+  values (Q4 9, Q5 8, Q17 9, Q22 10; they read 11, 9, 12 and 14 before the
+  names were narrowed, 17 before lanes carried their own). Only a set
   whose upload has DuckDB compute a lane gets an env; a plain base set, a
   row-count sentinel and a join materialised on the device get none. The upload
   cursor is brought to exactly those values once per upload session of the set,

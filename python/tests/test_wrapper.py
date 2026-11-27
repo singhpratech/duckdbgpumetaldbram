@@ -2487,7 +2487,69 @@ def run():
     set_drop_checks()
     cross_cursor_checks()
     merged_review_checks()
+    settings_names_checks()
     return report()
+
+
+def settings_names_checks():
+    """The settings a decision reads are the ones that can move its answer
+    (§5.11): a subquery setting only for a scalar subquery that can return two
+    rows, the ORDER BY literal setting only where an ORDER BY is, implicit
+    casting only where a string is, the division settings only where a '/'
+    is. And where one is not read, moving it does not change the answer."""
+    print("== settings a decision reads")
+    c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    n = duckdb.connect()
+    setup = ("CREATE OR REPLACE TABLE sn AS SELECT (i % 7)::BIGINT AS k, (i % 1000)::BIGINT AS v, "
+             "(i % 13)::DOUBLE AS d, 'x' || (i % 3) AS s FROM range(100000) r(i); "
+             "CREATE OR REPLACE TABLE sd AS SELECT i::BIGINT AS k, (i * 10)::BIGINT AS w FROM range(7) r(i)")
+    c.execute(setup)
+    n.execute(setup)
+    f = c._subquery_feats
+    check(f("SELECT 1 FROM sn WHERE v > (SELECT avg(w) FROM sd)") == {"subqueries_judged"},
+          "names: an ungrouped aggregate subquery returns one row (no subquery setting)")
+    check("multi_row_subquery" in f("SELECT 1 FROM sn WHERE v > (SELECT w FROM sd WHERE sd.k = sn.k)"),
+          "names: ... a plain scalar subquery may return two")
+    check("multi_row_subquery" in f("SELECT 1 FROM sn WHERE v > (SELECT max(w) FROM sd GROUP BY k)"),
+          "names: ... and so may a grouped aggregate")
+    check("multi_row_subquery" in f("SELECT 1 FROM sn WHERE v > (SELECT max(w) + unnest([1, 2]) FROM sd)"),
+          "names: ... and an aggregate beside a table function in the select list")
+    check("multi_row_subquery" not in f("SELECT 1 FROM sn WHERE EXISTS (SELECT * FROM sd WHERE sd.k = sn.k)"),
+          "names: an EXISTS subquery raises for no row count")
+    L = c._lane_names
+    check("scalar_subquery_error_on_multiple_rows" in L(None, "x"), "names: a lane not judged reads every setting")
+    check("order_by_non_integer_literal" in L({"subqueries_judged"}, "(SELECT list(w ORDER BY w) FROM sd)")
+          and "order_by_non_integer_literal" not in L({"subqueries_judged"}, "(SELECT max(w) FROM sd)"),
+          "names: the ORDER BY literal setting only where an ORDER BY is")
+    check("old_implicit_casting" in L({"string"}, "s") and "old_implicit_casting" not in L(set(), "v + 1"),
+          "names: implicit casting only where a string is")
+    check(L({"float"}, "d") & set(c._settings_names) <= {"ieee_floating_point_ops", "dialect_compatibility_mode",
+                                                          "max_expression_depth"},
+          "names: a DOUBLE lane reads ieee_floating_point_ops, not the division settings")
+    # and the answers: a statement whose decision does not read a setting answers
+    # as natively when that setting moves (on its own connection and behind it)
+    qs = ["SELECT k, count(*) FROM sn WHERE v > (SELECT avg(w) FROM sd) GROUP BY k ORDER BY k",
+          "SELECT k, sum(v) FROM sn WHERE EXISTS (SELECT 1 FROM sd WHERE sd.k = sn.k AND sd.w > 20) GROUP BY k ORDER BY k",
+          "SELECT k, sum(v * 2) FROM sn GROUP BY k ORDER BY k"]
+    flips = [("scalar_subquery_error_on_multiple_rows", "false"), ("order_by_non_integer_literal", "true"),
+             ("old_implicit_casting", "true"), ("integer_division", "true"), ("error_on_division_by_zero", "false")]
+    bad = []
+    for q in qs:
+        for _ in range(3):
+            c.execute(q).fetchall()
+        for name, val in flips:
+            if name not in c._settings_names:
+                continue
+            for how in ("seen", "unseen"):
+                (c if how == "seen" else c._raw).execute(f"SET {name} = {val}")
+                n.execute(f"SET {name} = {val}")
+                if c.execute(q).fetchall() != n.execute(q).fetchall():
+                    bad.append((q[:40], name, how))
+                c.execute(f"RESET {name}")
+                n.execute(f"RESET {name}")
+    check(not bad, f"names: a setting a decision does not read moves no answer ({bad})")
+    c.close()
+    n.close()
 
 
 def merged_review_checks():
