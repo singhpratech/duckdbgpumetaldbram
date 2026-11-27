@@ -1,12 +1,6 @@
 {
  "about": "Known-open failures of scripts/release_gate.py on the integration tree (the four rule-2 fixes, count_if and the settings branch merged), keyed by statement id (see docs/DEVELOPMENT.md, 'The release gate'). Each entry lists, per backend, the DuckDB versions it fails on ('on'); it is matched only there. A run fails on a failure not listed here and on a listed entry that now passes: remove entries as their fix merges. Written from --quick runs on Apple Silicon (Metal) under DuckDB 2.0.1, 1.5.6 and 2.0.0 (the per-backend merge); what remains is the relation re-read class, known-open by decision. CUDA entries are added with --merge-baseline.",
  "areas": {
-  "r2:pending": {
-   "entries": 2,
-   "fix": "branch fix/ext-rule1-r2-after (12a94bb)",
-   "open": true,
-   "what": "A result left pending by execute() is discarded when sql() routes a statement on the same connection; DuckDB 2.0 raises ResourceInUse there (1.5.6 answers, and passes)"
-  },
   "review:write-read": {
    "entries": 4,
    "fix": "known-open by decision (2026-11-27): the relation is DuckDB's own once handed back; the guard trips rather than answer from a stale set",
@@ -36,46 +30,6 @@
    },
    "outcome": "RAISED",
    "sql": "SELECT d.grp, sum(fw.v) FROM fw JOIN du d ON fw.k300 = d.id GROUP BY d.grp ORDER BY d.grp"
-  },
-  "1606829f34ec": {
-   "area": "r2:pending",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "2.0.0",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "r2-pending",
-   "on": {
-    "METAL": [
-     "2.0.0",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT c_s, count(*) FROM ft GROUP BY c_s ORDER BY c_s"
-  },
-  "9766cd11f7de": {
-   "area": "r2:pending",
-   "backend": [
-    "METAL"
-   ],
-   "duckdb": [
-    "2.0.0",
-    "2.0.1"
-   ],
-   "flaky": false,
-   "mode": "r2-pending",
-   "on": {
-    "METAL": [
-     "2.0.0",
-     "2.0.1"
-    ]
-   },
-   "outcome": "DIFFERENT",
-   "sql": "SELECT k7, count(*), sum(v) FROM ft GROUP BY k7 ORDER BY k7"
   },
   "a34b9b647224": {
    "area": "review:write-read",
