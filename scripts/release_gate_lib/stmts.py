@@ -934,6 +934,11 @@ R2_BETWEEN = [
     "CREATE INDEX IF NOT EXISTS r2ix ON ft(k7)", "EXPLAIN SELECT 1", "SET default_order = 'desc'",
     "CREATE TEMP TABLE IF NOT EXISTS ft AS SELECT 1 AS k7, 1::BIGINT AS v", "UPDATE ft SET v = v WHERE k7 = 1",
 ]
+# statements left unfetched before a sql() (r2:unfetched)
+R2_UNFETCHED = ["PRAGMA version", "SELECT 42 AS x", "SHOW TABLES", "DESCRIBE ft", "EXPLAIN SELECT 1",
+                "PRAGMA table_info('ft')", "CALL pragma_version()", "VALUES (1), (2)", "SELECT 1 AS a; SELECT 2 AS b",
+                "CHECKPOINT", "SET threads = 4", "CREATE TEMP TABLE IF NOT EXISTS r2u AS SELECT 1 AS a",
+                "SELECT k7, count(*) FROM ft GROUP BY k7"]
 R2_REL = ["SELECT k7, count(*), sum(v) FROM ft GROUP BY k7 ORDER BY k7",
           "SELECT c_s, count(*) FROM ft GROUP BY c_s ORDER BY c_s"]
 # tables and columns named like the wrapper's own markers (r2:hostile)
@@ -967,4 +972,5 @@ def generate_r2(seed: int) -> Dict[str, List[Stmt]]:
         "hostile": [_r2("hostile", t, pos, total) for t, pos, total in R2_HOSTILE],
         "attached": [_r2("attached", t, pos, total) for t, pos, total in R2_ATTACHED],
         "unrelated": [_r2("unrelated", t, pos, total) for t, pos, total in R2_UNRELATED],
+        "unfetched": [_r2("unfetched", t, [0]) for t in R2_REL[:1]],
     }

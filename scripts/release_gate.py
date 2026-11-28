@@ -48,7 +48,7 @@ sys.path.insert(0, HERE)
 
 MODES = ["eager", "lazy", "background", "write-same", "write-sibling", "write-raw", "settings", "warm", "cursor",
          "shipped", "review", "review-lazy", "write-read", "interrupt",
-         "r2-kinds", "r2-pending", "r2-rel-after", "r2-hostile", "r2-attached", "r2-unrelated"]
+         "r2-kinds", "r2-pending", "r2-rel-after", "r2-hostile", "r2-attached", "r2-unrelated", "r2-unfetched"]
 # Statement counts per mode. `None` = every generated statement of the pool.
 BUDGETS = {
     "quick": dict(random=0, literal=600, lazy=250, background=60, write=60, settings_per=1, warm=150, cursor=60,
@@ -132,6 +132,10 @@ def build_tasks(args, stmts_mod, modes_mod):
         tasks += [("r2-hostile-lazy", "basic", st, None) for st in r2["hostile"]]
     if "r2-attached" in want:
         tasks += [("r2-attached", "r2_attached", st, None) for st in r2["attached"]]
+    if "r2-unfetched" in want:
+        for i, kind in enumerate(stmts_mod.R2_UNFETCHED):
+            for via in ("same", "cursor"):
+                tasks += [(f"r2-unfetched:{i}{via[0]}", "r2_unfetched", st, (kind, via)) for st in r2["unfetched"]]
     if "r2-unrelated" in want:
         tasks += [("r2-unrelated", "r2_unrelated", st, None) for st in r2["unrelated"]]
     if "interrupt" in want:
@@ -281,6 +285,8 @@ def main(argv=None) -> int:
                 r = p.pending(eng, st)
             elif kind == "r2_rel_after":
                 r = p.rel_after(eng, st, par[0], par[1])
+            elif kind == "r2_unfetched":
+                r = p.unfetched(eng, st, par[0], par[1])
             elif kind == "r2_unrelated":
                 r = p.unrelated(eng, st)
             elif kind == "r2_attached":

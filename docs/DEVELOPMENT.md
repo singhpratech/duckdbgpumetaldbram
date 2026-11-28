@@ -176,7 +176,14 @@ the connection and on a cursor), `r2-hostile` (tables and columns named
 `interrupt_log`, `GPUDB_STALE`, `constant`, through `execute()` and `sql()`),
 `r2-attached` (a file ATTACHed and USEd, written by a plain connection of the
 same instance and then swapped for another file under the alias) and
-`r2-unrelated` (a relation write on another database must not cost the device).
+`r2-unrelated` (a relation write on another database must not cost the device)
+and `r2-unfetched` (a statement of each kind left unfetched, then `sql()`).
+Equality alone cannot see a statement that silently leaves the device — DuckDB
+answers it, and the answer is native's — so `r2-rel-after` and `r2-unfetched`
+also assert coverage: a statement a clean connection puts on the device must be
+on the device in the scenario too, unless its reason is one the scenario
+allows (DuckDB refusing the relation, or a result 1.5 would lose), and the
+next `sql()` after it must be on the device again.
 The fixed cost of a write is a speed question and belongs in the speed gate. Native mirrors the wrapper's handles, so a setting or a write reaches
 the expected answer exactly where plain DuckDB makes it reach.
 

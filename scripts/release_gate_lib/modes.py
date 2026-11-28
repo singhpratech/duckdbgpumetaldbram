@@ -442,8 +442,10 @@ class R2Protocol(ReviewProtocol):
         res = StmtResult(st.sid(self.mode), self.mode, st)
         sql = st.sql(0)
         self.one(res, "first", eng.g, eng.n, 0, cache=False)
+        clean = bool(_lr_of(eng.g).get("rewritten"))
         nat, nrel = _fetch(eng.n, sql, "sql")
         got, grel = _fetch(eng.g, sql, "sql")
+        self._coverage(res, "relation", sql, clean, _lr_of(eng.g))
         try:
             (eng.n if via == "same" else eng.n.cursor()).execute(between)
         except duckdb.Error as e:
@@ -452,8 +454,83 @@ class R2Protocol(ReviewProtocol):
         (eng.g if via == "same" else eng.g.cursor()).execute(between)
         if nrel is not None and grel is not None:
             self._manual(res, f"after:{between[:30]}", sql, _reread(nrel), _reread(grel), _lr_of(eng.g))
+        # coverage: the NEXT sql() is on the device again (nothing it reads keeps it off)
+        nat2, _ = _fetch(eng.n, sql, "sql")
+        got2, _ = _fetch(eng.g, sql, "sql")
+        self._manual(res, "next-sql", sql, nat2, got2, _lr_of(eng.g))
+        self._coverage(res, "next-sql", sql, clean, _lr_of(eng.g))
         for h in (eng.n, eng.g):            # leave the engine as it was found
             for undo in ("DROP TABLE IF EXISTS temp.ft", "RESET default_order"):
+                try:
+                    h.execute(undo)
+                except Exception:   # noqa: BLE001
+                    pass
+        return res
+
+    # ---- coverage: "this must have been rewritten" -------------------------------------------
+    # Equality alone cannot see a statement that silently leaves the device: DuckDB
+    # answers it, and the answer is native's. So where a scenario cannot change
+    # whether the device may answer, the gate asserts that it does: a statement a
+    # clean connection puts on the device (`clean`) must be on the device here too,
+    # unless its reason is one the scenario allows (`allowed`).
+    def _coverage(self, res, label, sql, clean: bool, lr, allowed=()) -> None:
+        if not clean:
+            return
+        rw = bool(lr.get("rewritten")) and not lr.get("fallback")
+        if rw or (lr.get("reason") or "") in allowed:
+            return
+        self._record(res, f"coverage:{label}", sql, DIFF,
+                     f"left the device ({lr.get('reason')}: {str(lr.get('detail') or '')[:140]}) where a clean "
+                     f"connection answers it there and nothing here requires DuckDB to",
+                     Res("rows", [], []), Res("rows", [], []), lr, 1)
+
+    def unfetched(self, eng: Engine, st, kind: str, via: str) -> StmtResult:
+        """A statement of `kind` left unfetched on the connection or a cursor, then
+        `sql()` of a statement a clean connection puts on the device: on the device
+        unless DuckDB itself refuses the relation (2.0, a result still streaming) or
+        would lose rows the user can still fetch (1.5); the relation's rows and
+        the earlier result's rest are native's; and once a relation was read, the
+        next `sql()` is on the device."""
+        res = StmtResult(st.sid(self.mode), self.mode, st)
+        sql = st.sql(0)
+        self.one(res, "first", eng.g, eng.n, 0, cache=False)
+        clean = bool(_lr_of(eng.g).get("rewritten"))
+        gh = eng.g if via == "same" else eng.g.cursor()
+        nh = eng.n if via == "same" else eng.n.cursor()
+        probe = eng.n.cursor()
+        try:
+            probe.execute(kind)
+            direct = len(probe.fetchall()) if probe.description else 0
+        except duckdb.Error:
+            direct = 0
+        outs = []
+        for h, is_g in ((nh, False), (gh, True)):
+            try:
+                h.execute(kind)
+            except duckdb.Error as e:
+                res.note = f"skipped: {str(e)[:80]}"
+                return res
+            rel = h.sql(sql)
+            lr = _lr_of(h) if is_g else {}
+            r = _reread(rel)
+            try:
+                rest = Res("rows", sorted(h.fetchall(), key=repr), [("rest", "?")])   # the earlier result: a multiset
+            except duckdb.Error as e:
+                rest = Res("dberr", err=str(e).splitlines()[0], cls=type(e).__name__)
+            outs.append((r, rest, lr))
+        (nr, nrest, _), (gr, grest, glr) = outs
+        self._manual(res, "relation", sql, nr, gr, glr)
+        self._manual(res, "rest", sql, nrest, grest, glr)
+        refuses = nr.kind == "dberr" and "ResourceInUse" in nr.cls
+        loses = direct > 0 and nrest.kind == "rows" and len(nrest.rows) < direct
+        self._coverage(res, "after-unfetched", sql, clean, glr,
+                       allowed=("pending", "transaction") if (refuses or loses) else ("transaction",))
+        got2, _ = _fetch(gh, sql, "sql")
+        nat2, _ = _fetch(nh, sql, "sql")
+        self._manual(res, "next-sql", sql, nat2, got2, _lr_of(gh))
+        self._coverage(res, "next-sql", sql, clean, _lr_of(gh), allowed=("transaction",))
+        for h in (eng.n, eng.g):
+            for undo in ("DROP TABLE IF EXISTS r2u", "RESET threads"):
                 try:
                     h.execute(undo)
                 except Exception:   # noqa: BLE001

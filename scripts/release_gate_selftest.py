@@ -258,10 +258,26 @@ def baseline_backends():
               "... a results file mixing versions is refused")
 
 
+def coverage_assertion():
+    print("\n-- a statement that must have been rewritten")
+    from release_gate_lib import modes as M
+    st = stmt("SELECT k7, count(*) FROM ft GROUP BY k7 ORDER BY k7", positions=[0])
+    p = M.R2Protocol("r2-unfetched", "execute", 0.0, None)
+    for clean, lr, allowed, want in ((True, {"rewritten": False, "reason": "pending"}, (), R.DIFF),
+                                     (True, {"rewritten": False, "reason": "pending"}, ("pending",), R.PASS),
+                                     (True, {"rewritten": True, "reason": ""}, (), R.PASS),
+                                     (False, {"rewritten": False, "reason": "threshold"}, (), R.PASS)):
+        res = M.StmtResult(st.sid("x"), "x", st)
+        p._coverage(res, "t", st.sql(0), clean, lr, allowed)
+        check(res.outcome == want, f"coverage: clean={clean} {lr['reason'] or 'rewritten'} allowed={allowed} -> "
+                                   f"{res.outcome}")
+
+
 if __name__ == "__main__":
     zero_sign()
     equal_values()
     order_binding()
     baseline_backends()
+    coverage_assertion()
     print(f"\n{len(FAILS)} failures" if FAILS else "\nall gate self-tests passed")
     sys.exit(1 if FAILS else 0)
