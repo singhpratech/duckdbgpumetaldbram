@@ -7990,6 +7990,52 @@ with and without thresholds) 16 / 19 of 22 on 2.0.1 and 17 / 20 on 1.5.6,
 identical query by query; the ORDER BY name and WHERE-literal lists 474 of 540
 and 57 rewritten, identical, on both versions.
 
+## 2026-11-27 — A result left unfetched kept sql() off the device for good
+
+Found by acceptance of the combined tree, from the second review's first fix:
+after `con.execute("PRAGMA version")` whose result was never fetched, every
+later `con.sql(q)` on that connection was handed to DuckDB untouched (reason
+`pending`), for the life of the connection — 23 of 24 rounds of a reviewer's
+repro on 2.0.1 — although DuckDB itself read the relation every time. The mark
+behind it was set by any `execute()` whose statement type can stream and
+cleared only by a read through the wrapper.
+
+What DuckDB does, measured with 20 statement kinds on 1.5.6, 2.0.0 and 2.0.1:
+on 2.0 a relation read beside a result still streaming is refused
+(ResourceInUseException) and a finished or materialised one is left intact —
+`PRAGMA version`, `EXPLAIN`, `CALL`, `EXECUTE` and `PIVOT` results are
+materialised there; on 1.5 a relation read silently drops any streaming result
+(everything but CALL / INSERT / CREATE …), but only when the relation is READ,
+not when `sql()` builds it. So on 2.0 nothing needs marking: the wrapper's
+first quiet query either runs without touching the result or is refused, and
+that refusal is the exact signal. On 1.5 the mark protects one sequence,
+`execute(q1); rel = sql(q2); fetchall()`, and now ends with the result it
+protects: a read to its end, the next `execute()`, or a read of any relation
+`sql()` handed back on that connection (which drops the result natively too).
+KNOWN_ISSUES lists the hold, and one difference that remains on 2.0: after an
+`execute()` the wrapper rewrote (a prepared `EXECUTE`, whose result 2.0
+materialises), a relation read on the connection succeeds where native's
+streaming result is refused.
+
+On the way: a cursor the user dropped lived on until the cycle collector ran,
+because the connection and its quiet view of itself (`_QuietConn`) referred to
+each other; its DuckDB cursor stayed open, and on 1.5.6 a transaction left
+there made a `CHECKPOINT` on the parent fail ("other write transactions
+active") where native had already closed it. The view now holds its
+connection weakly. A second cycle of the same effect came from
+`_interrupt.raise_if_interrupt`, which re-raised the exception from a local
+its own frame kept: the frame joined the exception's traceback, so after a
+refused or interrupted statement on 2.0 the frames under it, and the cursor
+they named, waited for the cycle collector too. Both are pinned by a test that
+drops a cursor with the cycle collector off.
+
+The gate missed the first defect because it compares answers: a statement
+that silently leaves the device gets native's answer. The `r2-rel-after` and
+new `r2-unfetched` classes now assert coverage — a statement a clean
+connection puts on the device must be on the device in the scenario too,
+unless DuckDB itself refuses or would lose a result — and both fail on the
+tree before this fix (12 statements on 2.0.1, 4 on 1.5.6).
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:

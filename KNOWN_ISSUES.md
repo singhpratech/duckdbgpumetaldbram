@@ -80,6 +80,26 @@ nothing of its own runs there at all. What remains, exactly:
   anything resident, so a write through the wrapper does not drop it on the
   device unless something the wrapper made is resident too. Before, every write
   dropped every `gpudb:v1` set in the process.
+- **On DuckDB 1.5, `sql()` after an `execute()` whose rows have not been read
+  to the end is handed to DuckDB untouched** (`reason == "pending"`): every
+  query the wrapper runs on the connection would drop those rows, which 1.5
+  only drops natively when a relation is READ. The exact sequence it protects
+  is `con.execute(q1); rel = con.sql(q2); con.fetchall()` (q1's rows natively).
+  It applies only to a result that can hold rows (a query, `PRAGMA version`,
+  `SHOW`, `DESCRIBE`, `EXPLAIN`, `EXECUTE`, a multi-statement string ending in a
+  query …), and it ends with that result: a read to its end (`fetchall`,
+  `df`, `arrow`, a `fetchone` that returns None …), another `execute()`, or a
+  read of any relation `sql()` returned on that connection (which drops the
+  rows natively too). DuckDB 2.0 refuses a relation beside a result still
+  streaming and keeps a finished one, so on 2.0 nothing is held up front: the
+  wrapper's first query either runs without touching the result or is refused,
+  and only then is the statement DuckDB's.
+- **On DuckDB 2.0, after an `execute()` of a statement the wrapper rewrote,
+  reading a relation on the same connection succeeds where native refuses
+  it** (ResourceInUseException) while that result is unread: the rewritten
+  statement runs as a prepared `EXECUTE`, whose result 2.0 materialises, where
+  native's query result streams. The rows of both are native's; only native's
+  refusal is missing.
 - **A write still costs 8–14 µs over native** with nothing resident (2.0.1,
   load 4–5; it was ~100 µs): the classification, the statement bracket the
   residency worker reads, and the caller-frame call, all in Python.

@@ -424,6 +424,70 @@ _MATERIALISED_TYPES = frozenset(("INSERT", "UPDATE", "DELETE", "CREATE", "DROP",
                                  "VACUUM", "COPY", "EXPORT", "ATTACH", "DETACH", "LOAD", "PREPARE", "CALL"))
 # what the user reads the connection's result with; a call of any of them means
 # the result is no longer one nothing was fetched from (`_r_fresh`)
+# the reads that consume the whole result (the others may leave rows)
+_READS_TO_END = frozenset(("fetchall", "fetchnumpy", "fetchdf", "df", "fetch_df", "fetch_arrow_table", "arrow", "pl",
+                           "torch", "tf", "to_arrow_table"))
+# §3.3, DuckDB 1.5 only: a relation executed on a connection silently drops a
+# result DuckDB is still streaming there (measured on 1.5.6: every row-returning
+# kind but CALL / INSERT / CREATE ...). 2.0 refuses instead
+# (ResourceInUseException) and leaves a finished result intact — measured on
+# 2.0.0 and 2.0.1 — so the wrapper's quiet queries either run without touching
+# the result or raise `_ResultPending`, the exact signal, and nothing is marked.
+_MARK_PENDING = int(str(duckdb.__version__).split(".")[0] or 0) < 2
+# 1.5: the relations `sql()` handed back, by connection; reading one drops a
+# pending result natively, so the connection's mark goes with it
+import weakref as _weakref
+_REL_CONN: "_weakref.WeakKeyDictionary" = _weakref.WeakKeyDictionary()
+_REL_EXECUTES = ("fetchall", "fetchone", "fetchmany", "fetchnumpy", "fetchdf", "df", "to_df", "fetch_df",
+                 "fetch_df_chunk", "arrow", "fetch_arrow_table", "to_arrow_table", "fetch_arrow_reader",
+                 "record_batch", "fetch_record_batch", "pl", "torch", "tf", "execute", "show", "create",
+                 "to_table", "insert_into", "write_csv", "to_csv", "write_parquet", "to_parquet")
+
+
+class _RelationRead:
+    """DuckDB 1.5: the class attribute standing in for a relation method that
+    executes the relation. Reading a relation `sql()` handed back drops what the
+    connection still had pending (natively), so that connection's mark goes."""
+    __slots__ = ("orig",)
+
+    def __init__(self, orig):
+        self.orig = orig
+
+    def __get__(self, inst, owner=None):
+        bound = self.orig.__get__(inst, owner)
+        if inst is None:
+            return bound
+        try:
+            conn = _REL_CONN.get(inst)
+        except TypeError:
+            conn = None
+        if conn is None:
+            return bound
+
+        def run(*a, **kw):
+            try:
+                return bound(*a, **kw)
+            finally:
+                conn._r_fresh = False
+        return run
+
+
+def _install_relation_reads() -> None:
+    cls = getattr(duckdb, "DuckDBPyRelation", None)
+    if cls is None or not _MARK_PENDING or getattr(cls, "_gpudb_reads", False):
+        return
+    try:
+        for name in _REL_EXECUTES:
+            orig = cls.__dict__.get(name)
+            if orig is not None and hasattr(orig, "__get__") and not isinstance(orig, _RelationRead):
+                setattr(cls, name, _RelationRead(orig))
+        cls._gpudb_reads = True
+    except (AttributeError, TypeError):
+        pass
+
+
+_install_relation_reads()
+
 _RESULT_READS = frozenset(("fetchone", "fetchmany", "fetchall", "fetchnumpy", "fetchdf", "df", "fetch_df",
                            "fetch_df_chunk", "fetch_arrow_table", "arrow", "pl", "torch", "tf",
                            "fetch_record_batch", "fetch_arrow_reader", "to_arrow_reader", "to_arrow_table",
@@ -477,11 +541,23 @@ class _QuietConn:
     the user's connection, with the wrapper's own queries run as relations, so
     the result the user may still be reading — rows and description — stays
     where it is. Outside that window (a `ViewCatalog` keeps the object it was
-    built with) it is the connection itself."""
-    __slots__ = ("_owner",)
+    built with) it is the connection itself. It holds its connection WEAKLY:
+    a strong reference made every Connection part of a reference cycle, so a
+    cursor the user dropped lived on until the cycle collector ran, its DuckDB
+    cursor with it — and a transaction or result still open there kept, for
+    instance, a CHECKPOINT on the parent failing ("other write transactions
+    active") where native had already closed it (measured on 1.5.6)."""
+    __slots__ = ("_ref",)
 
     def __init__(self, owner):
-        self._owner = owner
+        self._ref = _weakref.ref(owner)
+
+    @property
+    def _owner(self):
+        owner = self._ref()
+        if owner is None:
+            raise duckdb.ConnectionException("Connection already closed!")
+        return owner
 
     def execute(self, query, parameters=None, *a, **kw):
         raw = self._owner.__dict__["_raw_conn"]
@@ -1651,7 +1727,7 @@ class Connection:
             # what it leaves to read is its last statement's result (§3.3): a count
             # for the DML executemany is for, which DuckDB materialises
             stmts = self._split_of(query) if isinstance(query, str) else None
-            self._r_fresh = not stmts or stmts[-1].type not in _MATERIALISED_TYPES
+            self._r_fresh = _MARK_PENDING and (not stmts or stmts[-1].type not in _MATERIALISED_TYPES)
             self._manager.statement_end()
         return self
 
@@ -2045,7 +2121,7 @@ class Connection:
             self._r_fresh = False        # the result is gone, or (a parse error on 2.0) DuckDB keeps it and says so
             raise
         else:
-            self._r_fresh = self._r_streams
+            self._r_fresh = _MARK_PENDING and self._r_streams
         finally:
             self._manager.statement_end()
             self._after()
@@ -2338,6 +2414,17 @@ class Connection:
             d.why = f"{rows_out} rows returned by the resident operator > {bound} (output-bound)"
 
     def sql(self, query, **kw):
+        rel = self._sql(query, **kw)
+        if _MARK_PENDING and rel is not None:
+            # 1.5: reading this relation drops a result still pending on the
+            # connection, natively; the mark goes with it (`_note_relation_read`)
+            try:
+                _REL_CONN[rel] = self
+            except TypeError:
+                pass
+        return rel
+
+    def _sql(self, query, **kw):
         """`duckdb.sql`: a RELATION over the statement, rewritten where the
         decision says so. It takes the same decision path as `execute()` —
         the same cache, the same thresholds, the same staleness and error
@@ -2572,11 +2659,20 @@ class Connection:
     def __getattr__(self, name):
         attr = getattr(self._raw, name)
         if name in _RESULT_READS:
-            # §3.3: a read of the connection's result; after it, the result is not
-            # one nothing was fetched from (`_r_fresh`)
+            # §3.3: a read of the connection's result. The mark (`_r_fresh`) goes
+            # once nothing is left to read: a read to the end, or a partial read
+            # that came back short; a partial read that may leave rows keeps it
             def read(*a, **kw):
                 out = attr(*a, **kw)
-                self._r_fresh = False
+                if name == "fetchone":
+                    if out is None:
+                        self._r_fresh = False
+                elif name == "fetchmany":
+                    want = a[0] if a else kw.get("size", 1)
+                    if out is None or len(out) < (want or 1):
+                        self._r_fresh = False
+                elif name in _READS_TO_END:
+                    self._r_fresh = False
                 return out
             return read
         return attr
@@ -3177,7 +3273,9 @@ class Connection:
     # why a statement may not run anything of the wrapper's on the user's connection
     _HOLD_TEXT = {
         "pending": ("a result of an earlier statement on this connection may still be read, and anything the "
-                    "wrapper ran first would discard it, so DuckDB answers the statement untouched"),
+                    "wrapper ran first would discard it, so DuckDB answers the statement untouched (on DuckDB "
+                    "1.5: read that result to its end, run another statement with execute(), or read any "
+                    "relation sql() returned on this connection, and sql() reaches the device again)"),
         "observed": ("profiling or query logging is on for this connection, and the wrapper's own queries would "
                      "appear in it, so DuckDB answers the statement untouched"),
     }

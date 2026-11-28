@@ -577,13 +577,24 @@ transaction, and its `query_progress` / `last_profiling_output`; query logging
    kept) and 1.5 silently drops one nothing was fetched from yet. In both cases
    the statement goes to DuckDB untouched (`reason == "pending"`), so the caller
    sees DuckDB's own behaviour — on 2.0 the `ResourceInUseException` native
-   raises. "Nothing fetched yet" is tracked in Python: `_r_fresh` is set by an
-   `execute()` whose last statement's type streams (everything but INSERT,
-   UPDATE, DELETE, CREATE, DROP, ALTER, SET, TRANSACTION, VACUUM, COPY, EXPORT,
-   ATTACH, DETACH, LOAD, PREPARE, CALL — measured per type on 1.5.6 and 2.0.1)
-   and cleared by any read of the result through the wrapper. So
-   `execute(q).fetchall()` then `sql(q2)`, and `execute("CREATE …")` then
-   `sql(q2)`, stay on the device.
+   raises. On 2.0 nothing more is needed: the wrapper's first query is the
+   exact test (it runs without touching a finished result, or it is refused),
+   so nothing is marked up front. On 1.5 the drop is silent, and natively it
+   happens only when a relation is READ, so the one sequence a quiet query
+   would change is `execute(q1); rel = sql(q2); fetchall()`. There a mark
+   (`_r_fresh`, 1.5 only) holds `sql()`: it is set by an `execute()` whose last
+   statement's type streams (everything but INSERT, UPDATE, DELETE, CREATE,
+   DROP, ALTER, SET, TRANSACTION, VACUUM, COPY, EXPORT, ATTACH, DETACH, LOAD,
+   PREPARE, CALL — measured per type on 1.5.6, 2.0.0 and 2.0.1) and it goes
+   with the result it protects: a read to its end (`fetchall`, `df`, `arrow`, a
+   `fetchone` that comes back None, a `fetchmany` that comes back short), the
+   next `execute()`, or a read of any relation `sql()` handed back on that
+   connection, which drops the result natively too (`_RelationRead`, on the
+   relation class's executing methods, 1.5 only). An earlier version marked on
+   2.0 too and cleared the mark only on a read through the wrapper, so a
+   statement left unfetched (`PRAGMA version`, never read) kept every later
+   `sql()` on that connection off the device for good — 23 of 24 rounds of a
+   reviewer's repro on 2.0.1.
 3. **The extension's registry is the process's, so what reads or changes only
    it runs on a side cursor**: `gpu_invalidate` before a write
    (`_device_invalidate`), `gpu_drop_resident` (`_release_sets`), the guards and

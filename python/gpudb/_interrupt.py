@@ -34,4 +34,10 @@ def raise_if_interrupt(e: BaseException = None) -> None:
     if e is None:
         e = sys.exc_info()[1]
     if e is not None and is_interrupt(e) and threading.current_thread().name != BACKGROUND_THREAD:
-        raise e
+        try:
+            raise e
+        finally:
+            # this frame joins the exception's traceback: holding the exception in
+            # a local would make the two a reference cycle, keeping every frame
+            # under it (and the connection they hold) until the cycle collector runs
+            e = None

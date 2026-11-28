@@ -2496,6 +2496,7 @@ def run():
     attached_db_checks()
     statement_effect_checks()
     users_connection_checks()
+    unfetched_coverage_checks()
     return report()
 
 
@@ -8421,6 +8422,149 @@ def users_connection_checks():
     ref.close()
 
 
+
+def unfetched_coverage_checks():
+    """§3.3: a result left unfetched on the connection keeps `sql()` off the device
+    only where routing would change what the user sees — where DuckDB itself
+    refuses the relation (2.0, a result still streaming) or would lose rows the
+    user can still fetch (1.5, a streaming result with rows) — and that hold ends
+    with the result (read to its end, or dropped by a relation read natively).
+    Everywhere else the next `sql()` is on the device, and everything the user
+    can observe is native's."""
+    print("== sql() after an unfetched result: coverage and results")
+    if not has_device(gpudb.connect()):
+        skip("unfetched coverage: no device on this machine")
+        return
+    q = UC_AGG
+
+    def fetched(c, k):
+        try:
+            c.execute(k)
+            return c.fetchall() if c.description else []
+        except Exception as e:      # noqa: BLE001
+            return "raised " + type(e).__name__
+
+    lost, equal, ended, materialised = [], [], [], []
+    for kind in UC_KINDS:
+        for via in ("root", "cursor"):
+            con, ref = _uc_pair(False)
+            con.execute(q).fetchall()
+            ref.execute(q).fetchall()
+            ref2 = duckdb.connect()
+            ref2.execute(UC_SETUP)
+            direct = fetched(ref2, kind)
+            ref2.close()
+            gh = con if via == "root" else con.cursor()
+            nh = ref if via == "root" else ref.cursor()
+            if via == "cursor":
+                gh.execute(q).fetchall()
+                nh.execute(q).fetchall()
+            outs = []
+            first_rw = False
+            for h, is_g in ((nh, False), (gh, True)):
+                try:
+                    h.execute(kind)
+                    first = "ok"
+                except Exception as e:      # noqa: BLE001
+                    first = "raised " + type(e).__name__
+                if is_g:
+                    first_rw = bool(h.last_rewrite().get("rewritten"))
+                rel = h.sql(q)
+                rw = h.last_rewrite()["rewritten"] if is_g else None
+                try:
+                    r = sorted(rel.fetchall())
+                except Exception as e:      # noqa: BLE001
+                    r = "raised " + type(e).__name__
+                try:
+                    rest = h.fetchall()
+                except Exception as e:      # noqa: BLE001
+                    rest = "raised " + type(e).__name__
+                outs.append((first, r, rest, rw))
+            (nf, nr, nrest, _), (gf, gr, grest, grw) = outs
+            refuses = isinstance(nr, str) and "ResourceInUse" in nr
+            if (nf, nr, nrest) != (gf, gr, grest):
+                if first_rw and refuses and gr == sorted(ref.execute(q).fetchall()) and grest == nrest:
+                    # KNOWN_ISSUES: a statement the wrapper rewrote runs as a prepared
+                    # EXECUTE, whose result DuckDB 2.0 materialises; a relation read
+                    # after it then succeeds where native's streaming result is refused
+                    materialised.append((kind[:30], via))
+                else:
+                    equal.append((kind[:30], via, str((nf, nr, nrest))[:90], str((gf, gr, grest))[:90]))
+            loses = isinstance(direct, list) and len(direct) > 0 and isinstance(nrest, list) and len(nrest) < len(direct)
+            # a transaction is DuckDB's by design (reason 'transaction'), whatever its result
+            in_tx = gh.last_rewrite()["reason"] == "transaction"
+            if not grw and not refuses and not loses and nf == "ok" and not in_tx:
+                lost.append((kind[:40], via, gh.last_rewrite()["reason"]))
+            # a hold ends with the result it protects: the next sql() is on the device
+            rel2 = gh.sql(q)
+            rel2.fetchall()
+            if not gh.last_rewrite()["rewritten"] and nf == "ok" and gh.last_rewrite()["reason"] != "transaction":
+                ended.append((kind[:40], via, gh.last_rewrite()["reason"]))
+            con.close()
+            ref.close()
+    for b in lost[:5]:
+        print("     off the device:", b)
+    check(not lost, f"unfetched: after each of {len(UC_KINDS)} statement kinds left unfetched (connection and cursor), "
+                    f"sql() is on the device unless DuckDB refuses or would lose rows ({len(lost)} not)")
+    check(not equal, f"unfetched: ... and the relation's rows and the earlier result's rest are native's "
+                     f"({equal[:2]})")
+    check(not ended, f"unfetched: ... and a hold ends with the result it protects ({ended[:3]})")
+    # the reviewer's pattern: the result is never fetched, only relations are read;
+    # natively the first relation read ends it (1.5 drops it) or it never blocked (2.0)
+    stuck = []
+    for kind in ("PRAGMA version", "SELECT 42 AS x", UC_Q1, "PRAGMA table_info('uc')", "SHOW TABLES"):
+        for via in ("root", "cursor"):
+            con, ref = _uc_pair(False)
+            h = con if via == "root" else con.cursor()
+            h.execute(q).fetchall()
+            h.execute(kind)
+            for _ in range(3):
+                rel = h.sql(q)
+                try:
+                    rel.fetchall()
+                except Exception:          # noqa: BLE001 — 2.0 refuses while the result streams, as natively
+                    h.fetchall()           # read it to its end, as a user must
+            if not h.last_rewrite()["rewritten"]:
+                stuck.append((kind[:30], via, h.last_rewrite()["reason"]))
+            con.close()
+            ref.close()
+    check(not stuck, f"unfetched: a result never fetched does not keep sql() off the device once a relation was read "
+                     f"({stuck[:3]})")
+    # a cursor the user drops is closed when native's would be (reference counting,
+    # not the cycle collector): what it still had open does not outlive it
+    import gc
+    import weakref
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        con, ref = _uc_pair(False)
+        con.execute(q).fetchall()
+        cur = con.cursor()
+        cur.execute("SELECT 1; SELECT 2")
+        try:
+            cur.sql(q).fetchall()
+        except duckdb.Error:
+            pass                    # 2.0 refuses beside the streaming result, as natively
+        w = weakref.ref(cur)
+        del cur
+        alive = w() is not None
+        try:
+            con.execute("CHECKPOINT")
+            ck = "ok"
+        except Exception as e:      # noqa: BLE001
+            ck = type(e).__name__
+        con.close()
+        ref.close()
+    finally:
+        if was:
+            gc.enable()
+    check(not alive and ck == "ok", f"unfetched: a dropped cursor is closed at once, as natively (alive: {alive}, "
+                                    f"CHECKPOINT on its parent: {ck})")
+    if materialised:
+        skip(f"unfetched: after an execute() the wrapper rewrote (a prepared EXECUTE, materialised by DuckDB 2.0), "
+             f"a relation read succeeds where native refuses it ({len(materialised)} cases, KNOWN_ISSUES)")
+
+
 def report():
     print()
     if SKIPS:
@@ -8437,3 +8581,4 @@ if __name__ == "__main__":
 
 def test_wrapper():   # pytest entry
     assert run() == 0
+
