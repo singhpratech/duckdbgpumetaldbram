@@ -2500,6 +2500,7 @@ def run():
     unfetched_coverage_checks()
     plan_listing_checks()
     temp_view_family_checks()
+    fast_path_checks()
     return report()
 
 
@@ -8953,6 +8954,71 @@ def temp_view_family_checks():
                   f"stays on the device ({on})")
         for c in (C, NC, P, NP):
             c.close()
+
+
+def fast_path_checks():
+    """What every statement pays before it runs: the tests that read the whole
+    text are substring tests on the text lowered once, and a pattern runs only
+    where its words are present — so a long statement costs a few µs to route,
+    not hundreds (measured: 353 µs for 12 KB before), and what the patterns
+    find is unchanged."""
+    from gpudb import connection as C
+    con = gpudb.connect()
+    # statements that turn profiling or logging on or off, however spelled
+    con.execute("PRAGMA Enable_Profiling = 'no_output'")
+    on = bool(con._profiling)
+    con.execute("SELECT 1;\n  pragma DISABLE_PROFILING")
+    off = not con._profiling
+    check(on and off, f"fast path: PRAGMA enable/disable_profiling seen in any case and after `;` ({on}, {off})")
+    ok_log = True
+    try:
+        con.execute("CALL Enable_Logging()")
+        ok_log = bool(con._root()._logging)
+        con.execute("CALL disable_logging()")
+        ok_log = ok_log and not con._root()._logging
+    except duckdb.Error as e:
+        ok_log = "logging" in str(e).lower()      # a DuckDB without the function: nothing to see
+    check(ok_log, "fast path: enable_logging() / disable_logging() seen in any case")
+    # a gpu_ name in any case moves the device generation
+    before = C._DEVICE[0]
+    con.execute("SELECT 'Gpu_x' AS a").fetchall()
+    check(C._DEVICE[0] == before + 1, f"fast path: a gpu_ name in any case is noticed ({before} -> {C._DEVICE[0]})")
+    # the prepared-statement catalog in upper case lists the user's statements only
+    g = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    g.execute("CREATE TABLE t AS SELECT i % 10 AS k, i AS v FROM range(100000) r(i)")
+    for _ in range(6):
+        g.execute("SELECT k, sum(v) FROM t GROUP BY k ORDER BY k").fetchall()
+    names = [r[0] for r in g.execute("SELECT NAME FROM DUCKDB_PREPARED_STATEMENTS()").fetchall()]
+    check(bool(g._plans or g._owed_deallocs is not None) and not any(n.startswith("gpudb_plan_") for n in names),
+          f"fast path: DUCKDB_PREPARED_STATEMENTS() in upper case lists the user's statements only ({names})")
+    g.close()
+    # the word tests in front of the aggregate patterns change no answer
+    texts = ["SELECT k, sum(v) FROM t GROUP BY k", "select k from t group\n by k", "SELECT SUM(v) FROM a JOIN b ON true",
+             "SELECT sum(v) FROM t", "SELECT DISTINCT k FROM t", "SELECT DISTINCT ON (k) k FROM t", "SELECT 42",
+             "SELECT count(*) FROM a, b", "SELECT Max (x) FROM t, u", "SELECT avg(x) from t", "SELECT 'group by' AS s",
+             "SELECT 1 FROM t WHERE s = 'count(' ", "SELECT\tMIN\n(\nx) FROM t"]
+    bad = [(t, sg) for t in texts for sg in (False, True)
+           if C._maybe_aggregate(t, sg) != bool(C._GROUP_BY_RE.search(t) or
+                                                 (C._GLOBAL_AGG_RE if sg else C._GLOBAL_AGG_JOIN_RE).search(t) or
+                                                 C._SELECT_DISTINCT_RE.search(t))]
+    check(not bad, f"fast path: the aggregate test answers as its patterns do ({bad[:3]})")
+    # routing a long statement costs a small part of running it (was ~12 %)
+    q = "SELECT " + ", ".join(f"{i} AS c{i}" for i in range(1000))
+    raw = con.__dict__["_raw_conn"]
+    con.execute(q).fetchall()
+
+    def best(f, n=20):
+        out = 1e9
+        for _ in range(5):
+            t0 = time.perf_counter()
+            for _ in range(n):
+                f()
+            out = min(out, (time.perf_counter() - t0) / n)
+        return out
+    r_t, n_t = best(lambda: con._route(q, None)), best(lambda: raw.execute(q).fetchall())
+    check(r_t < 0.05 * n_t, f"fast path: routing a 12 KB SELECT costs {r_t*1e6:.0f} µs, "
+                            f"{100*r_t/n_t:.1f} % of running it natively ({n_t*1e6:.0f} µs)")
+    con.close()
 
 
 def report():

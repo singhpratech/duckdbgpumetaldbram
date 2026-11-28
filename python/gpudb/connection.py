@@ -306,14 +306,26 @@ _GLOBAL_AGG_RE = re.compile(
 _SELECT_DISTINCT_RE = re.compile(r"\bSELECT\s+DISTINCT\b(?!\s+ON\b)", re.IGNORECASE)   # a GROUP BY in disguise (§4.21)
 
 
-def _maybe_aggregate(sql: str, single_global: bool = False) -> bool:
-    glob = _GLOBAL_AGG_RE if single_global else _GLOBAL_AGG_JOIN_RE
-    return bool(_GROUP_BY_RE.search(sql) or glob.search(sql) or _SELECT_DISTINCT_RE.search(sql))
+_AGG_WORDS = ("sum", "count", "min", "max", "avg")
+
+
+def _maybe_aggregate(sql: str, single_global: bool = False, lowered: Optional[str] = None) -> bool:
+    """Each pattern tries its alternation at every character (~330 µs over
+    12 KB of text with no aggregate in it): it runs only where the lowered text
+    holds the words it needs. (What only Unicode case folding would add to a
+    match — a dotless ı for the i of `min` — is no aggregate to DuckDB.)"""
+    ql = sql.lower() if lowered is None else lowered
+    if "group" in ql and _GROUP_BY_RE.search(sql):
+        return True
+    if "from" in ql and any(w in ql for w in _AGG_WORDS):
+        glob = _GLOBAL_AGG_RE if single_global else _GLOBAL_AGG_JOIN_RE
+        if glob.search(sql):
+            return True
+    return "distinct" in ql and bool(_SELECT_DISTINCT_RE.search(sql))
 _SELECT_START_RE = re.compile(r"^\s*(SELECT|FROM|VALUES)\b", re.IGNORECASE)
 _TABLE_REF_RE = re.compile(r'\bFROM\s+((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)){0,2})', re.IGNORECASE)
 _MAX_STATEMENT_BYTES = 16 * 1024
 STALE_MARKER = "GPUDB_STALE"
-_PREPARED_LIST_RE = re.compile(r"prepared_statements", re.IGNORECASE)
 _TIES_GUARD_RE = re.compile(r"""(?:\berror|"error")\('""" + _rewrite.TIES_MARKER + r": the first ")
 # ... and what a pushed top-k's tie guard says when it stops (_rewrite.ties_qualify):
 # the k it was rendered for and the column the ORDER BY named.
@@ -608,7 +620,6 @@ _OBSERVER_RE = re.compile(
     r"(?:^|;)\s*(?P<verb>PRAGMA|SET|RESET)\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?"
     r"(?P<name>enable_profil\w*|disable_profil\w*|enable_logging)\b(?P<value>\s*(?:=|\bTO\b)\s*'?\w*)?"
     r"|\b(?P<fn>enable_logging|disable_logging)\s*\(", re.IGNORECASE | re.MULTILINE)
-_GPU_NAME_RE = re.compile(r"gpu_", re.IGNORECASE)
 # §5.4: the extension's registry is the process's. [0] moves whenever anything may
 # have become resident (a decision reached residency, a set was put back in the
 # queue, a statement named a gpu_ function); [1] is [0] as it stood before the last
@@ -2227,7 +2238,9 @@ class Connection:
                 # it inside the timed region, so the measured rule 1 sees it.
                 run = self._planned(sql) if (self._last.rewritten and not parameters and self._last_plannable
                                              and sql == self._last.sql) else sql
-                _as_caller(self._raw.execute, run, parameters, _all_frames=self._scan_all_frames())
+                # the connection itself, not `_raw`: execute() never runs inside
+                # this connection's own sql() routing, where `_raw` is the quiet one
+                _as_caller(self.__dict__["_raw_conn"].execute, run, parameters, _all_frames=self._scan_all_frames())
                 _ms = (time.perf_counter() - t0) * 1000.0
                 if self._last.rewritten:
                     # §5.11: the settings read is a cost only the rewritten
@@ -2806,11 +2819,33 @@ class Connection:
         root._write_snapshot = tuple(known.get(f, s) for f, s in zip(files, now))
         root._files_dirty = False
 
+    # the three reads of the connection's result that a statement loop calls: real
+    # methods, so that a read costs no attribute fallback and no closure (§3.3: on
+    # 1.5 each one ends the mark of a result left pending, as `__getattr__` does
+    # for the other reads; on 2.0 nothing is marked)
+    def fetchall(self):
+        out = self.__dict__["_raw_conn"].fetchall()
+        self._r_fresh = False
+        return out
+
+    def fetchone(self):
+        out = self.__dict__["_raw_conn"].fetchone()
+        if out is None:
+            self._r_fresh = False
+        return out
+
+    def fetchmany(self, *a, **kw):
+        out = self.__dict__["_raw_conn"].fetchmany(*a, **kw)
+        want = a[0] if a else kw.get("size", 1)
+        if out is None or len(out) < (want or 1):
+            self._r_fresh = False
+        return out
+
     def __getattr__(self, name):
         attr = getattr(self._raw, name)
         if _HOOKS["has_con"] is False and name in _HOOKS["factories"]:
             return _gpudb_relation_call(attr, "derive", self)   # DuckDB 1.x: its relation is tagged
-        if name in _RESULT_READS:
+        if _MARK_PENDING and name in _RESULT_READS:
             # §3.3: a read of the connection's result. The mark (`_r_fresh`) goes
             # once nothing is left to read: a read to the end, or a partial read
             # that came back short; a partial read that may leave rows keeps it
@@ -3152,7 +3187,13 @@ class Connection:
         which the body fills in where it knows better and `_detail()`
         composes from the decision otherwise."""
         self._r_streams = True                  # until the statement's type says otherwise
-        if isinstance(query, str) and _GPU_NAME_RE.search(query):
+        # the text lowered once, for the substring tests below and in _route_body:
+        # a case-insensitive regex search costs per character, on every statement
+        # (~32 µs over 10 KB against ~7 for lower() and `in`), and lower() maps
+        # nothing else onto the ASCII letters these names are spelled with
+        ql = self._query_lower = query.lower() if isinstance(query, str) else ""
+        self._query_lower_of = query
+        if "gpu_" in ql:
             _DEVICE[0] += 1                     # a gpu_ call by hand may upload a set (§5.4)
         fkey = (query, self._settings_key) if isinstance(query, str) else None
         failures = self.__dict__.setdefault("_route_failures", {})
@@ -3311,8 +3352,10 @@ class Connection:
         self._last_inner_note = ""
         self._uploaded_now = False
         self._relation_write_check()
-        if isinstance(query, str) and _PREPARED_LIST_RE.search(query) and \
-                (self._plans or self._owed_deallocs):
+        ql = (self.__dict__["_query_lower"] if self.__dict__.get("_query_lower_of") is query else
+              query.lower() if isinstance(query, str) else "")
+        if (self._plans or self._owed_deallocs) and isinstance(query, str) and \
+                "prepared_statements" in ql:
             # a statement that reads the prepared-statement catalog sees the
             # user's own statements only: this connection's plans go first, and
             # are prepared again by later runs
@@ -3322,7 +3365,9 @@ class Connection:
             self._last.reason = "shape"
             return query
         self._observer_stmt = False
-        if _OBSERVER_RE.search(query):
+        # every text the pattern matches names `profil…` or `…logging`: the search
+        # (which tries its alternation at every character) runs only then
+        if ("profil" in ql or "logging" in ql) and _OBSERVER_RE.search(query):
             self._note_observers(query)
             # the statement itself turns profiling / logging on or off: nothing of
             # the wrapper's may run right before it either (`_scan_all_frames`)
@@ -3351,7 +3396,7 @@ class Connection:
             big = self._names_big_table(query)
             # a view stands for its definition: the aggregate may be inside it (§4.20)
             sg = getattr(self, "_global", False)
-            agg = _maybe_aggregate(query, sg)         # two DOTALL regexes over the text: run once
+            agg = _maybe_aggregate(query, sg, ql)     # two DOTALL regexes over the text: run once
             if not big or (not agg and not self._names_view(query)):
                 self._last.reason = "threshold" if agg else "shape"
                 self._last.detail = (

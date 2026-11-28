@@ -8141,6 +8141,37 @@ ends (interrupted at 0.3 s, at 3.4 s, or not at all, on the branch alone too),
 so each side now runs in its own process and a run that was not interrupted is
 repeated.
 
+## 2026-11-27 — What a statement pays before it runs
+
+`SELECT 42` measured 68 µs through the wrapper against 61 natively, where the
+tree before the user's-connection work had been at parity. With DuckDB's own
+threads in play a fetch of so small a result takes either ~6 or ~14 µs,
+depending on whether DuckDB's worker has already finished. Work done between
+`execute()` and the fetch can therefore hide inside that wait, and "parity"
+was partly that. With `threads = 1` the wrapper's own time was 6 µs before and
+8 µs after.
+
+Two causes:
+- Every result read went through `__getattr__` and a new closure, and the
+  `_raw` property was used where the connection itself would do. That is
+  about 1 µs on a short statement.
+- Three whole-text searches added for the profiling / logging observers, `gpu_`
+  names and the prepared-statement catalog. The observer pattern tries an
+  alternation at every character: 6 µs over 321 characters and 203 µs over
+  10.8 KB, on every statement.
+
+The older aggregate test in the fast path had the same shape: 330 µs of the
+353 µs a 12 KB SELECT spent being routed.
+
+Now the text is lowered once, and each search is a substring test on it. A
+pattern runs only where the words it needs are present (equal answers on
+47 001 statements of the gate's corpus and TPC-H). The three reads of the
+connection's result are real methods.
+
+Routing a 12 KB SELECT now takes 37 µs (1.3 % of running it). With one DuckDB
+thread, `SELECT 42` costs 6 µs more than natively, as before, and a long
+INSERT costs the same as natively.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:
