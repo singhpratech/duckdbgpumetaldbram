@@ -879,7 +879,8 @@ def backoff():   # noqa: C901
         cur = Cur(0, then="Binder Error: no such column")
         _m, _st, bad = step(cur)
         check(bad == "failed", f"sort cache: a real error still fails the session ({bad!r})")
-        cur = Cur(0, then="no resident column k")
+        # the extension's own wording (gpu_resident.cpp): `<function>: no resident column named '<name>'`
+        cur = Cur(0, then="Invalid Input Error: gpu_prepare_resident: no resident column named 'k'")
         _m, _st, bad = step(cur)
         check(bad == "recheck",
               f"sort cache: lanes that left the store under it ask for a re-sighting ({bad!r})")

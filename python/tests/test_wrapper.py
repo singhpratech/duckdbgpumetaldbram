@@ -2476,6 +2476,7 @@ def run():
     rule1_review_checks()
     replacement_scan_checks()
     output_name_checks()
+    rule1_r2_checks()
     overload_checks()
     rewrite_error_checks()
     budget_checks()
@@ -2497,6 +2498,8 @@ def run():
     statement_effect_checks()
     users_connection_checks()
     unfetched_coverage_checks()
+    plan_listing_checks()
+    temp_view_family_checks()
     return report()
 
 
@@ -6792,7 +6795,17 @@ def _typed(cur, sql):
         return ("error", type(e).__name__), None
 
 
-def _until_rewritten(con, sql, secs=20.0):
+def _until_rewritten(con, sql, secs=None):
+    """Run `sql` until the device answers it, for a bounded time. A background
+    upload step may wait up to GPUDB_UPLOAD_QUIET_MAX_S (20 s) for a quiet
+    window on a contended machine (§5.5), and a set rebuilt after a write is
+    two such steps (its row-count sentinel, then the set), so the bound is two
+    of them plus 20 s; a statement that is resident returns at once (measured:
+    1.8–2.2 s for a rebuilt subquery lane in background mode, at the point of
+    the suite where it was seen to time out at 20 s)."""
+    if secs is None:
+        quiet = float(os.environ.get("GPUDB_UPLOAD_QUIET_MAX_S", "20") or 20)
+        secs = 2 * quiet + 20.0
     t_end = time.time() + secs
     while True:
         _typed(con, sql)
@@ -7633,6 +7646,289 @@ CREATE TABLE onm_d AS SELECT i::INTEGER id, (i % 3)::INTEGER g FROM range(7) r(i
     check(not wrong, f"output names: native's names and types on every form ({len(wrong)} of {total} differ: "
                      f"{[(w[1][:60], [x[0] for x in w[2]] if isinstance(w[2], list) else w[2], [x[0] for x in w[3]] if isinstance(w[3], list) else w[3]) for w in wrong[:3]]})")
     check(rewritten > total // 2, f"output names: and the device answers most of them ({rewritten} of {total})")
+def _r2_frames_probe(con, name):
+    """python_scan_all_frames: an object of an OUTER user frame, named like the
+    wrapper's own locals (`query`, `a`, `kw`, `run`, `parameters`)."""
+    query = con.sql("SELECT 'query' AS w")        # noqa: F841
+    a = con.sql("SELECT 'a' AS w")                # noqa: F841
+    kw = con.sql("SELECT 'kw' AS w")              # noqa: F841
+    run = con.sql("SELECT 'run' AS w")            # noqa: F841
+    parameters = con.sql("SELECT 'parameters' AS w")   # noqa: F841
+    outer_only = con.sql("SELECT 'outer' AS w")   # noqa: F841
+
+    def inner():
+        out = []
+        for how in ("execute", "sql"):
+            try:
+                out.append(_rs_out(getattr(con, how)(f"SELECT * FROM {name}")))
+            except Exception as e:
+                out.append(("err", type(e).__name__, str(e)))
+        return out
+    return inner()
+
+
+def rule1_r2_checks():
+    """Second review of the rule-1 fixes: relation hooks reach no code that
+    does not use gpudb (§5.9); python_scan_all_frames walks the user's frames
+    only (§3.3); no error is classified by text a user controls (_errors);
+    the wrapper's prepared statements never touch the user's; a `*` over a
+    derived table and a temporary view are bound as DuckDB binds them."""
+    import inspect
+    import subprocess
+    import traceback
+    from gpudb import connection as _cn
+    print("== rule 1, second review: relation hooks, all frames, error classes, prepared statements")
+    setup = "CREATE TABLE r2 AS SELECT (i % 7)::INTEGER AS k, (i % 50)::INTEGER AS v FROM range(5000) r(i)"
+    Q = "SELECT k, sum(v) FROM r2 GROUP BY k ORDER BY k"
+    dev = None
+
+    # 1. a relation write on a database no gpudb connection holds changes nothing
+    logs = []
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False, log=logs.append)
+    con.execute(setup)
+    dev = has_device(con)
+    for _ in range(3):
+        con.execute(Q).fetchall()
+    other = duckdb.connect()
+    other.execute("CREATE TABLE log (a INTEGER)")
+    ocur = other.cursor()
+    kept = []
+    for act in (lambda: other.table("log").insert([1]),
+                lambda: other.table("log").update({"a": duckdb.ConstantExpression(2)}),
+                lambda: other.sql("SELECT 1").query("x", "UPDATE log SET a = 3"),
+                lambda: ocur.sql("SELECT 1").query("x", "UPDATE log SET a = 4"),
+                lambda: other.sql("SELECT 1").query("x", "CREATE OR REPLACE TABLE log2 AS SELECT 1")):
+        act()
+        con.execute(Q).fetchall()
+        kept.append(bool(con.last_rewrite()["rewritten"]) or not dev)
+    dropped = [m for m in logs if "relation" in str(m) and "dropped" in str(m)]
+    check(all(kept) and not dropped, f"relation hooks: another database's relation writes drop nothing of gpudb's "
+                                     f"({kept}, {len(dropped)} drops)")
+
+    # ... and its relations get DuckDB's own methods: no gpudb frame, DuckDB's signature
+    def frames_of(f):
+        try:
+            f()
+        except Exception as e:
+            return [fr.filename for fr in traceback.extract_tb(e.__traceback__)]
+        return []
+    tb = frames_of(lambda: other.table("log").insert(["nope"]))
+    pkg = os.path.dirname(_cn.__file__)
+    check(tb and not any(f.startswith(pkg) for f in tb),
+          f"relation hooks: another connection's relation error has no gpudb frame ({[os.path.basename(f) for f in tb]})")
+    r_other = other.sql("SELECT 1 AS a")
+    cls = duckdb.DuckDBPyRelation
+    sig_ok = True
+    for name in ("update", "query"):
+        try:
+            sig = str(inspect.signature(getattr(r_other, name)))
+            sig_ok = sig_ok and "*a" not in sig
+        except ValueError:
+            pass                                       # DuckDB 1.x: no signature natively either
+        bound = getattr(r_other, name)
+        sig_ok = sig_ok and getattr(cls, name).__name__ == name \
+            and getattr(getattr(bound, "__func__", bound), "__module__", "") != _cn.__name__
+    check(sig_ok, "relation hooks: DuckDB's names and signatures on the class and on another connection's relation")
+
+    # 2. a relation of gpudb's that writes without moving a row count is seen,
+    #    whichever handle or derivation made it
+    seen = []
+    for act in (lambda: con.table("r2").update({"v": duckdb.ColumnExpression("v") + 1}),
+                lambda: con.sql("SELECT 1").query("x", "UPDATE r2 SET v = v + 1"),
+                lambda: con.cursor().sql("SELECT 1").query("x", "UPDATE r2 SET v = v + 1"),
+                lambda: con.sql("SELECT * FROM r2").filter("k > 0").query("x", "UPDATE r2 SET v = v + 1"),
+                lambda: con.table("r2").project("k").query("x", "UPDATE r2 SET v = v + 1"),
+                lambda: con.table("r2")["k"].query("x", "UPDATE r2 SET v = v + 1"),
+                lambda: con.values([1]).query("x", "UPDATE r2 SET v = v + 1")):
+        for _ in range(2):
+            con.execute(Q).fetchall()
+        act()
+        seen.append(con.execute(Q).fetchall() == con._raw.execute(Q).fetchall())
+    check(all(seen), f"relation hooks: gpudb's own relation writes are seen, from every handle and derivation ({seen})")
+    tb = frames_of(lambda: con.table("r2").update({"nope": duckdb.ConstantExpression(1)}))
+    check(sum(f.startswith(pkg) for f in tb) <= 1,
+          f"relation hooks: a gpudb relation's own error carries at most the one wrapper frame "
+          f"({[os.path.basename(f) for f in tb]})")
+    con.close()
+    other.close()
+
+    # the methods are DuckDB's again once the last gpudb connection closes
+    code = ("import duckdb, gpudb\ncls = duckdb.DuckDBPyRelation\n"
+            "before = {n: cls.__dict__.get(n) for n in ('update', 'query', 'filter')}\n"
+            "a = gpudb.connect(); b = gpudb.connect()\n"
+            "mid = all(cls.__dict__.get(n) is not before[n] for n in ('update', 'query'))\n"
+            "a.close(); held = all(cls.__dict__.get(n) is not before[n] for n in ('update', 'query'))\n"
+            "b.close(); after = all(cls.__dict__.get(n) is before[n] for n in before)\n"
+            "print('HOOKS', mid, held, after)\n")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    check("HOOKS True True True" in p.stdout,
+          f"relation hooks: in place while a gpudb connection is open, DuckDB's own after the last closes "
+          f"({(p.stdout + p.stderr).strip()[-120:]})")
+
+    # a connection collected while the hooks' lock is held on the same thread (the
+    # garbage collector runs finalizers wherever it runs) must not deadlock
+    code = ("import gc, duckdb, gpudb\nfrom gpudb import connection as cn\nkeep = gpudb.connect()\n"
+            "c = gpudb.connect()\nwith cn._HOOKS['lock']:\n    del c\n    gc.collect()\nprint('NO DEADLOCK')\n")
+    try:
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
+        out = p.stdout + p.stderr
+    except subprocess.TimeoutExpired:
+        out = "timed out"
+    check("NO DEADLOCK" in out, f"relation hooks: a finalizer that releases them runs under their lock ({out.strip()[-80:]})")
+
+    # 3. python_scan_all_frames: the user's frames, outward, and nothing of the wrapper's
+    nat = duckdb.connect(config={"python_scan_all_frames": "true"})
+    con = gpudb.connect(config={"python_scan_all_frames": "true"}, residency="eager", floor_rows=0, thresholds=False)
+    for c in (nat, con):
+        c.execute("CREATE TABLE rs_cat AS SELECT 'catalog' AS w; CREATE TABLE rs_ins (w VARCHAR); "
+                  "CREATE TABLE rs_big AS SELECT (i % 7)::INTEGER AS k, (i % 50)::INTEGER AS v FROM range(5000) r(i)")
+    bad = [n for n in ("query", "a", "kw", "run", "parameters", "outer_only", "self", "nothing_here")
+           if _r2_frames_probe(nat, n) != _r2_frames_probe(con, n)]
+    check(not bad, f"python_scan_all_frames: an outer frame's object named like the wrapper's locals reads as natively ({bad})")
+    want, got = _rs_scenarios(nat), _rs_scenarios(con)
+    diff = [k for k in want if want[k] != got.get(k)]
+    check(not diff, f"python_scan_all_frames: native's rows and errors from {len(want)} frames and entry points "
+                    f"({len(diff)} differ: {[(k, str(got.get(k))[:90]) for k in diff[:3]]})")
+    try:
+        m = __import__("pandas")
+    except ImportError:
+        skip("python_scan_all_frames: pandas is not installed, so a DataFrame is not tried")
+    else:
+        dn, dw = _rs_frames(nat, m.DataFrame({"a": [1, 2, 3], "k": [1, 1, 2]})), \
+            _rs_frames(con, m.DataFrame({"a": [1, 2, 3], "k": [1, 1, 2]}))
+        bad = [k for k in dn if dn[k] != dw.get(k)]
+        check(not bad, f"python_scan_all_frames: a DataFrame reads as natively through every entry point ({bad[:3]})")
+    nat.close()
+    con.close()
+    # Ctrl-C while the statement runs on the chain's thread: what DuckDB raises, and the handle still works
+    # Each side runs in a process of its own. Native DuckDB itself does not always
+    # see a SIGINT sent 0.3 s into the statement before the statement ends (measured
+    # on 2.0.1: interrupted at 0.3 s or at 3.4 s, the latter racing the statement's
+    # own end, on this tree and on the branch alone), so a run in which native was
+    # not interrupted proves nothing and is repeated, up to three times.
+    def ctrlc(make):
+        code = ("import duckdb, gpudb, os, signal, threading, sys, time\n"
+                "q = 'SELECT count(*) FROM range(3000000000) a(i) WHERE i % 7 = 3'\n"
+                f"c = {make}(config={{'python_scan_all_frames': 'true'}})\n"
+                "threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()\n"
+                "try:\n    c.execute(q).fetchall(); out = 'finished'\n"
+                "except BaseException as e:\n"
+                "    out = (type(e).__name__, str(e), type(e.__cause__).__name__)\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)   # a late signal must not cut the report\n"
+                "time.sleep(0.4)\n"
+                "print('CTRLC', out, c.execute('SELECT 42').fetchall(), flush=True)\n")
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300)
+        return ([ln for ln in p.stdout.splitlines() if ln.startswith("CTRLC")] or ["no report: " + p.stderr[-120:]])[0]
+
+    def interrupted(make):
+        # Neither side always sees a SIGINT sent 0.3 s into the statement before the
+        # statement ends (measured on 2.0.1 and 1.5.6, native too: interrupted at
+        # 0.3 s, at 3.4 s, or not at all, on this tree and on the branch alone): a
+        # run that was not interrupted proves nothing and is repeated, three times
+        line = ""
+        for _attempt in range(3):
+            line = ctrlc(make)
+            if line.startswith("CTRLC") and "finished" not in line:
+                return line
+        return None if "finished" in line else line
+    nat_line = interrupted("duckdb.connect")
+    if nat_line is None:
+        skip("python_scan_all_frames: Ctrl-C: native DuckDB did not stop the statement in three tries")
+    else:
+        got_line = interrupted("gpudb.connect")
+        check(nat_line == got_line,
+              f"python_scan_all_frames: Ctrl-C stops the statement and raises what DuckDB raises "
+              f"({[nat_line, got_line]})")
+    # set at run time, on one cursor only (a session setting)
+    nat = duckdb.connect()
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    before = (_r2_frames_probe(nat, "run"), _r2_frames_probe(con, "run"))
+    nat.execute("SET python_scan_all_frames = true")
+    con.execute("SET python_scan_all_frames = true")
+    after = (_r2_frames_probe(nat, "kw"), _r2_frames_probe(con, "kw"))
+    ncur, gcur = nat.cursor(), con.cursor()
+    cur = (_r2_frames_probe(ncur, "run"), _r2_frames_probe(gcur, "run"))
+    check(before[0] == before[1] and after[0] == after[1] and cur[0] == cur[1],
+          f"python_scan_all_frames: a SET at run time, and a cursor that does not inherit it, as natively "
+          f"({before[0] == before[1]}, {after[0] == after[1]}, {cur[0] == cur[1]})")
+    nat.close()
+    con.close()
+
+    # 4. no error is classified by text a user controls
+    cases = [(duckdb.InvalidInputException("Invalid Input Error: gpu_resident_dictionary: no resident set named "
+                                           "'gpudb:v1:memory:main:interrupt_log:1:s,v'"), False),
+             (duckdb.InvalidInputException("Invalid Input Error: column \"INTERRUPT Error: x\" not found"), False),
+             (duckdb.BinderException("Binder Error: Referenced column \"interrupted\" not found"), False),
+             (duckdb.InterruptException("INTERRUPT Error: Interrupted!"), True)]
+    wrong = [str(e)[:50] for e, want_i in cases if bool(_cn._is_interrupt(e)) != want_i]
+    check(not wrong, f"error classes: an interrupt is DuckDB's InterruptException, never a name in the text ({wrong})")
+    try:
+        from gpudb import _errors
+    except ImportError:
+        _errors = None
+    hostile = ["Invalid Input Error: gpu_upload: no resident set named 'x:GPUDB_STALE: y'",
+               "Catalog Error: Table with name GPUDB_STALE: does not exist!",
+               "Invalid Input Error: gpu_upload: set 'out of memory' refused"]
+    ok = _errors is not None and not any(_errors.has_marker(h, "GPUDB_STALE") for h in hostile) \
+        and not _errors.device_oom(hostile[2]) and _errors.has_marker("Invalid Input Error: GPUDB_STALE: gpu_x: y", "GPUDB_STALE") \
+        and _errors.device_oom("Invalid Input Error: gpu_upload: device allocation failed (Metal) for 'interrupt_log'") \
+        and not _errors.literal_decline("my_constant with 2 arguments")
+    check(ok, "error classes: markers only at the start, phrases only in the extension's own lead-in, literal declines whole")
+
+    # 5. the wrapper's prepared statements never replace, run or drop the user's
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    con.execute(setup)
+    for n in range(1, 6):
+        con.execute(f"PREPARE gpudb_plan_{n} AS SELECT {n} AS mine")
+    for q in (Q, "SELECT k, count(*) FROM r2 WHERE v > 3 GROUP BY k ORDER BY k", "SELECT k, max(v) FROM r2 GROUP BY k ORDER BY k"):
+        want_q = con._raw.execute(q).fetchall()
+        for _ in range(4):
+            got_q = con.execute(q).fetchall()
+        check(got_q == want_q, f"prepared statements: a user's gpudb_plan_N leaves the wrapper's answer alone ({q[:40]})")
+    mine = []
+    for n in range(1, 6):
+        try:
+            mine.append(con.execute(f"EXECUTE gpudb_plan_{n}").fetchall())
+        except duckdb.Error as e:
+            mine.append(type(e).__name__)
+    listed = sorted(r[0] for r in con.execute("SELECT name FROM duckdb_prepared_statements()").fetchall())
+    check(mine == [[(n,)] for n in range(1, 6)], f"prepared statements: the user's own run as theirs ({mine})")
+    check(listed == [f"gpudb_plan_{n}" for n in range(1, 6)],
+          f"prepared statements: duckdb_prepared_statements() through the wrapper lists the user's only ({listed})")
+    con.close()
+
+    # 6. `*` over a derived table that computes a column, and a temporary view that shadows a view
+    con = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    nat = duckdb.connect()
+    for c in (con, nat):
+        c.execute(setup + "; CREATE VIEW r2v AS SELECT k, v FROM r2 WHERE v > 2")
+    forms = ["SELECT k, sum(v) FROM (SELECT * FROM (SELECT k, (v + 100) AS v FROM r2) AS u) AS w GROUP BY k ORDER BY k",
+             "SELECT k, sum(v) FROM (SELECT * FROM (SELECT k, (v + 100) AS v FROM r2)) GROUP BY k ORDER BY k",
+             "SELECT u.k, sum(u.v) FROM (SELECT * FROM (SELECT k, v * 2 AS v FROM r2) AS i) AS u GROUP BY u.k ORDER BY 1",
+             "SELECT * FROM (SELECT k, (v + 100) AS v FROM r2) AS u ORDER BY k, v LIMIT 5",
+             "SELECT k, sum(v) FROM (SELECT * FROM (SELECT * FROM r2 WHERE v > 3) AS a) AS b GROUP BY k ORDER BY k"]
+    for c in (con, nat):
+        c.execute("CREATE VIEW r2w AS SELECT * FROM (SELECT k, (v + 100) AS v FROM r2) AS u")
+    forms.append("SELECT k, sum(v) FROM r2w GROUP BY k ORDER BY k")
+    bad = []
+    for f in forms:
+        for _ in range(3):
+            g = con.execute(f).fetchall()
+        if g != nat.execute(f).fetchall():
+            bad.append(f[:60])
+    check(not bad, f"derived tables: a `*` over a computed column reads the computed value ({bad})")
+    q = "SELECT k, sum(v) FROM r2v GROUP BY k ORDER BY k"
+    for _ in range(3):
+        con.execute(q).fetchall()
+    res = []
+    for ddl in ("CREATE TEMP VIEW r2v AS SELECT k, v + 1000 AS v FROM r2",
+                "CREATE OR REPLACE TEMP VIEW r2v AS SELECT k, v + 2000 AS v FROM r2"):
+        con.execute(ddl)
+        nat.execute(ddl)
+        res.append(con.execute(q).fetchall() == nat.execute(q).fetchall())
+    check(all(res), f"views: a temporary view that shadows a view of the schema is the one read ({res})")
     con.close()
     nat.close()
 
@@ -8563,6 +8859,100 @@ def unfetched_coverage_checks():
     if materialised:
         skip(f"unfetched: after an execute() the wrapper rewrote (a prepared EXECUTE, materialised by DuckDB 2.0), "
              f"a relation read succeeds where native refuses it ({len(materialised)} cases, KNOWN_ISSUES)")
+
+
+def plan_listing_checks():
+    """A statement reading `duckdb_prepared_statements()` lists the user's own
+    statements only, through execute() and sql(), in a transaction or not,
+    beside a result still pending or not — and leaves that pending result as
+    natively. The wrapper's plans are owed a DEALLOCATE that would otherwise
+    wait for its next PREPARE (§3.3)."""
+    L = "SELECT name FROM duckdb_prepared_statements() ORDER BY name"
+    q = "SELECT k, sum(v) FROM t GROUP BY k ORDER BY k"
+
+    def one(make, path, pending, tx):
+        c = make()
+        c.execute("CREATE TABLE t AS SELECT i % 10 AS k, i AS v FROM range(100000) r(i)")
+        c.execute("PREPARE mine AS SELECT 1")
+        for _ in range(6):
+            c.execute(q).fetchall()
+        if tx:
+            c.execute("BEGIN")
+        if pending:
+            c.execute(pending)
+        try:
+            got = (c.execute(L) if path == "execute" else c.sql(L)).fetchall()
+        except Exception as e:
+            got = type(e).__name__
+        try:
+            rest = c.fetchall()
+        except Exception as e:
+            rest = type(e).__name__
+        planned = bool(getattr(c, "_plans", None) is not None)
+        c.close()
+        return got, rest, planned
+
+    shown = 0
+    for path in ("execute", "sql"):
+        for pending in ("", "PRAGMA table_info('t')", "SELECT * FROM range(5)"):
+            for tx in (False, True):
+                nat = one(duckdb.connect, path, pending, tx)
+                got = one(lambda: gpudb.connect(residency="eager", floor_rows=0, thresholds=False),
+                          path, pending, tx)
+                check(nat[:2] == got[:2],
+                      f"prepared statements listed as natively: {path}, pending {pending or 'none'!r}, "
+                      f"{'in' if tx else 'outside'} a transaction ({nat[:2]} vs {got[:2]})")
+                shown += 1
+    # the wrapper did have a plan to hide: a run of the same statement prepares one
+    c = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+    c.execute("CREATE TABLE t AS SELECT i % 10 AS k, i AS v FROM range(100000) r(i)")
+    for _ in range(6):
+        c.execute(q).fetchall()
+    check(bool(c._plans), f"plan listing: the wrapper holds a plan of its own to hide ({len(c._plans)})")
+    c.close()
+
+
+def temp_view_family_checks():
+    """A temporary view is one connection's: when a cursor (or the connection)
+    creates one over a view of the schema, that member reads it — never a
+    decision the family shared while the schema view was inlined — and the
+    other member keeps the schema view on the device."""
+    setup = ("CREATE TABLE r2 AS SELECT i % 7 AS k, i AS v FROM range(200000) r(i); "
+             "CREATE VIEW r2v AS SELECT k, v FROM r2 WHERE v > 2")
+    q = "SELECT k, sum(v) FROM r2v GROUP BY k ORDER BY k"
+    steps = [("start", None, None, (True, True)),
+             ("a cursor's TEMP view", "C", "CREATE TEMP VIEW r2v AS SELECT k, v + 1000 AS v FROM r2", (True, False)),
+             ("the connection's TEMP view", "P", "CREATE TEMP VIEW r2v AS SELECT k, v + 5 AS v FROM r2", (False, False)),
+             ("the cursor's replaced", "C", "CREATE OR REPLACE TEMP VIEW r2v AS SELECT k, v + 2000 AS v FROM r2", (False, False)),
+             ("the cursor's dropped", "C", "DROP VIEW temp.r2v", (False, True)),
+             ("the connection's dropped", "P", "DROP VIEW temp.r2v", (True, True))]
+    for path in ("execute", "sql"):
+        P = gpudb.connect(residency="eager", floor_rows=0, thresholds=False)
+        NP = duckdb.connect()
+        for c in (P, NP):
+            c.execute(setup)
+        C, NC = P.cursor(), NP.cursor()
+
+        def run(c):
+            r = None
+            for _ in range(3):
+                r = (c.execute(q) if path == "execute" else c.sql(q)).fetchall()
+            return r
+        for name, who, ddl, dev in steps:
+            if ddl:
+                (C if who == "C" else P).execute(ddl)
+                (NC if who == "C" else NP).execute(ddl)
+            same, on = [], []
+            for w, n in ((P, NP), (C, NC)):
+                same.append(run(w) == run(n))
+                on.append(w.last_rewrite()["rewritten"])
+            check(all(same), f"temporary views in a family ({path}, {name}): both members read as natively ({same})")
+            # only a member with no temporary view of the name is required on the device
+            check(all(o for o, want in zip(on, dev) if want),
+                  f"temporary views in a family ({path}, {name}): a member the view does not shadow "
+                  f"stays on the device ({on})")
+        for c in (C, NC, P, NP):
+            c.close()
 
 
 def report():

@@ -8036,6 +8036,111 @@ connection puts on the device must be on the device in the scenario too,
 unless DuckDB itself refuses or would lose a result — and both fail on the
 tree before this fix (12 statements on 2.0.1, 4 on 1.5.6).
 
+## 2026-11-27 — A second rule-1 review: relation hooks, all frames, error text, plan names
+
+A second independent review of the rule-1 fixes found five things, and this
+work found three more on the way.
+
+*Relation hooks reached code that never used gpudb.* The relation-write count
+added earlier the same day wrapped `DuckDBPyRelation`'s write methods
+process-wide: a plain DuckDB connection's `other.table("log").insert([i])` on
+an unrelated database dropped every gpudb connection's sets (0 of 40
+statements rewritten after it), and plain DuckDB code saw `(self, *a, **kw)`
+signatures and 5-frame tracebacks where DuckDB has 2. Measured with no hook at
+all (1.5.6, 2.0.1): `insert`, `insert_into`, `create`, `create_view` and a new
+table are all caught by what the wrapper already reads; only `update` and a
+non-SELECT `query(name, sql)` change data unseen, on an in-memory database. On
+2.x a relation carries the connection object that made it (`_con`), so the
+attribution is exact; on 1.x the relations the wrapper hands out are tagged
+and the tag follows every method that makes a relation (including `rel.k` and
+`rel["k"]`). The methods are now descriptors that hand any other relation
+DuckDB's own bound method (~0.14 µs per attribute lookup while a gpudb
+connection is open, nothing once the last one closes), and the count is per
+family. After: unrelated relation writes drop nothing, gpudb's own `update` /
+`query` writes are seen from every handle and derivation (7 of 7).
+
+*`python_scan_all_frames` scanned the wrapper.* With the setting on, DuckDB
+walks `f_back` (each frame's locals, then its globals; measured on all three
+versions) and found the wrapper's `query`, `a`, `kw`, `run`, `parameters`
+before the user's outer frames. The call now runs at the end of a chain of
+synthetic frames that mirrors the user's chain, on a fresh thread so nothing
+lies beyond it (~32 µs per statement, only with the setting on). Ctrl-C raises
+DuckDB's own `RuntimeError: Query interrupted` (chained to the
+KeyboardInterrupt on 1.x, as natively); a simulated interrupt
+(`_thread.interrupt_main`) wakes no blocked wait, so the wait runs in 50 ms
+slices.
+
+*Error text decided handling.* A table named `interrupt_log` made rewritten
+statements' failures re-raise as interrupts (13 user-visible errors in 4 144
+runs of the reviewer's race, 0 after; 11 on the published tree). Every such
+decision is now in `gpudb._errors`, keyed on type or on the extension's fixed
+lead-in. Along the way the tie-guard check was made to match the serialized
+`"error"('GPUDB_TIES` call: anchoring it on `error('` alone made `sql()` hand
+back relations that raised `GPUDB_TIES` on first read (caught by the suite).
+
+*Plan names collided.* A user's `PREPARE gpudb_plan_2` was overwritten and then
+deallocated by the wrapper; names now carry a random part per handle, and a
+statement through the wrapper that lists prepared statements drops the
+wrapper's first.
+
+*Native DuckDB 2.0.x raises on a LEFT JOIN that matches nothing* (17 rows,
+grouped by the build side, ordered): `ConversionException` INT128 → INT8, from
+compressed materialization narrowing the sum by the input column's
+statistics; 1.5.6 answers. gpudb returns 1.5.6's answer; documented, not
+emulated (KNOWN_ISSUES 2).
+
+Found on the way, both wrong answers in every release since the feature:
+a `*` over a derived table that computes a column under a base column's name
+was folded into `SELECT * FROM t` and read `t.v` (§4.16); and a TEMPORARY view
+shadowing a schema view was ignored for the schema's definition (§4.20).
+
+Remaining: one wrapper frame in a gpudb relation's error traceback, the
+wrapper's plans visible on the raw connection (KNOWN_ISSUES 3, 4), and a `*`
+over a derived table of plain named columns now declines.
+
+## 2026-11-27 — The hooks branch on the combined tree
+
+Merging the relation-hooks branch (per-family relation descriptors, errors
+classified by kind, random plan names, the all-frames call, star folding,
+temporary views) onto the tree where nothing of the wrapper's runs on the
+user's connection after its statement met that rule once: the branch reads
+`python_scan_all_frames` with `execute()` just before the user's native call,
+in `sql()` and in a relation's methods, which replaced a result the user was
+still reading (`PRAGMA table_info` then `sql()` came back with no rows to
+fetch on 2.0.1, found by the unfetched-result checks). It is now read as a
+relation, which keeps a finished result; beside a result still streaming, or
+under profiling or query logging, or in the statement that turns either on or
+off, the value last read stands. The relation-read hook that ends a 1.5 hold
+also follows the branch's tagging of derived relations.
+
+A second meeting point: the branch drops the wrapper's cached plans before a
+statement that reads `duckdb_prepared_statements()`, so that the listing shows
+the user's statements only, and on this tree dropping a plan only queues its
+DEALLOCATE for the next PREPARE (so as not to replace the user's result). The
+listing showed `gpudb_plan_…` again through every entry point, in a transaction
+or not. A DEALLOCATE never aborts a transaction, whether the name exists or not
+(1.5.6, 2.0.0, 2.0.1), so the queued ones now run before such a statement:
+through execute() directly, since the user's statement replaces the result
+anyway; through sql() on 2.0 as a relation statement, which keeps a finished
+result and is refused beside a streaming one, as the user's own read would be;
+through sql() on 1.5 at the read of the relation handed back, which natively
+drops whatever is pending. A temporary view over a view of the schema, created
+by a cursor or by its connection, is read by that member only, through both
+entry points, and the other member stays on the device.
+
+Two suite checks were flaky for reasons outside the code, measured rather than
+guessed. A subquery lane rebuilt in background mode after a `CREATE OR REPLACE`
+of its table became resident in 1.8–2.2 s on fe29362, 4b847c4, dd42fbe and this
+tree alike, on 2.0.0 and 1.5.6, at the point of the suite where it had been
+seen to time out after 20 s: no regression. The check's 20 s equals the
+upload's own back-off bound for a contended machine (GPUDB_UPLOAD_QUIET_MAX_S,
+per step, and a rebuild is two steps), so the wait is now twice that bound plus
+20 s. And the Ctrl-C check under `python_scan_all_frames`: native DuckDB does
+not always see a SIGINT sent 0.3 s into the statement before the statement
+ends (interrupted at 0.3 s, at 3.4 s, or not at all, on the branch alone too),
+so each side now runs in its own process and a run that was not interrupted is
+repeated.
+
 ## Open questions
 
 - **`median`, `stddev`, several DISTINCT columns, `avg` beside a DISTINCT**:

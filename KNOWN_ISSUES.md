@@ -104,6 +104,49 @@ nothing of its own runs there at all. What remains, exactly:
   load 4–5; it was ~100 µs): the classification, the statement bracket the
   residency worker reads, and the caller-frame call, all in Python.
 
+**3. DuckDB 2.0.0 / 2.0.1 raise where gpudb answers: `sum` over a LEFT JOIN
+that matches nothing, grouped and ordered.** Plain DuckDB 2.0.0 and 2.0.1
+raise `ConversionException: Type INT128 with value 136 can't be cast because
+the value is out of range for the destination type INT8` for
+
+```sql
+CREATE TABLE f AS SELECT 0 AS fk, i::BIGINT AS v FROM range(17) r(i);
+CREATE TABLE d AS SELECT 0 AS id, 'x' AS name, 0 AS grp;
+SELECT d.name, sum(f.v) FROM f LEFT JOIN d ON f.fk = d.id AND d.grp = 4
+GROUP BY d.name ORDER BY d.name;
+```
+
+and DuckDB 1.5.6 returns `[(None, 136)]`. It needs all three of: an ON
+condition that keeps no build row (every probe row lands in the NULL group),
+an ORDER BY of the grouped result, and a group sum outside the range of an
+8-bit integer. `SET disabled_optimizers = 'compressed_materialization'` (or
+`'statistics_propagation'`) avoids it. `min`, `max`, `avg` and `count` are not
+affected; `sum` is also affected under GROUP BY ALL, a RIGHT JOIN written the
+other way round, `sum(v * 1000)` and beside a `count(*)`. When gpudb rewrites
+such a statement, the device computes the sum and gpudb returns 1.5.6's
+answer where 2.0.x raises. This is a DuckDB defect, not emulated. Nothing in
+the wrapper depends on it: the measured rule's native re-timing of such a
+template raises, which leaves the template on the device, and the answer is
+the same on every run.
+
+**4. The wrapper's prepared statements are visible outside the wrapper.** A
+rewritten template is kept as a prepared statement on the user's connection
+(the plan is reused: 0.03–0.1 ms per statement, up to 0.7 ms for a global
+aggregate). Its name is `gpudb_plan_<random>_<n>`, with a random part chosen
+per connection, so it cannot collide with a name the user chooses; through the
+wrapper, a statement that reads `duckdb_prepared_statements()` first drops the
+wrapper's plans, so it lists only the user's. Read without the wrapper (on the
+underlying DuckDB connection) the list still shows the wrapper's entries.
+
+**5. A relation of a gpudb connection: one wrapper frame in its error
+tracebacks.** `rel.update(...)` and `rel.query(name, sql)` on a relation a
+gpudb connection made (and, on DuckDB 1.x, every method that makes a new
+relation from it) are called through the wrapper, which counts writes that
+move no row count (§5.9). A DuckDB error raised there carries one frame of
+the wrapper between the caller's and DuckDB's; its type and text are DuckDB's.
+Relations of plain DuckDB connections are untouched: they get DuckDB's own
+methods.
+
 ---
 
 ## Documented intentional divergences from SQL spec

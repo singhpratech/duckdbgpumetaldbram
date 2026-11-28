@@ -290,7 +290,7 @@ def template(sql: str, tree_of: Callable[[str], Any]) -> Tuple[str, Tuple[str, .
         try:
             tree = tree_of(sql)
         except Exception as e:
-            if type(e).__name__ == "InterruptException" or "INTERRUPT" in str(e).upper():
+            if type(e).__name__ == "InterruptException":
                 raise                   # the user's, never a reason to key differently
             return exact
         if not isinstance(tree, dict) or tree.get("error"):
